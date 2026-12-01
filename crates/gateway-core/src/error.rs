@@ -1,0 +1,85 @@
+//! Error types. Each stage has its own narrow error that converts into
+//! [`GatewayError`], which the server maps to an OpenAI-style error response.
+
+use std::time::Duration;
+
+use thiserror::Error;
+
+/// A failure reported by an upstream provider adapter.
+#[derive(Debug, Clone, Error)]
+#[error("provider `{provider}` failed{}: {message}", status_suffix(*.status))]
+pub struct ProviderError {
+    pub provider: String,
+    /// Upstream HTTP status, when the failure came from a response.
+    pub status: Option<u16>,
+    pub message: String,
+    /// Whether trying another provider could succeed (timeouts, 429, 5xx).
+    pub retryable: bool,
+}
+
+fn status_suffix(status: Option<u16>) -> String {
+    status.map(|s| format!(" (HTTP {s})")).unwrap_or_default()
+}
+
+/// Authentication failure; deliberately carries no detail for the client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+pub enum AuthError {
+    #[error("missing or invalid gateway API key")]
+    InvalidKey,
+}
+
+/// Top-level error returned by the gateway pipeline.
+#[derive(Debug, Clone, Error)]
+pub enum GatewayError {
+    #[error("unauthorized")]
+    Unauthorized,
+    #[error("rate limited, retry after {retry_after:?}")]
+    RateLimited { retry_after: Duration },
+    #[error("bad request: {0}")]
+    BadRequest(String),
+    #[error("no provider configured for model `{0}`")]
+    NoProviderForModel(String),
+    #[error("all providers failed")]
+    AllProvidersFailed(Vec<ProviderError>),
+    #[error("internal error: {0}")]
+    Internal(String),
+}
+
+impl From<AuthError> for GatewayError {
+    fn from(_: AuthError) -> Self {
+        GatewayError::Unauthorized
+    }
+}
+
+impl From<ProviderError> for GatewayError {
+    fn from(err: ProviderError) -> Self {
+        GatewayError::AllProvidersFailed(vec![err])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_error_display_includes_status() {
+        let err = ProviderError {
+            provider: "openai".into(),
+            status: Some(503),
+            message: "overloaded".into(),
+            retryable: true,
+        };
+        assert_eq!(
+            err.to_string(),
+            "provider `openai` failed (HTTP 503): overloaded"
+        );
+    }
+
+    #[test]
+    fn auth_error_becomes_unauthorized() {
+        assert!(matches!(
+            GatewayError::from(AuthError::InvalidKey),
+            GatewayError::Unauthorized
+        ));
+    }
+}

@@ -1,0 +1,20 @@
+# LLM Gateway configuration. Copy to config.toml and adjust.
+# API keys are never stored here: each entry names the environment variable
+# that holds its key.
+
+[server]
+listen = "0.0.0.0:8080"
+
+# One entry per application allowed to call the gateway.
+[[clients]]
+id = "resume-tailor"
+api_key_env = "GW_KEY_RESUME_TAILOR"
+
+# Upstream providers. Phase 1 supports kind = "openai" only.
+[[providers]]
+name = "openai"
+kind = "openai"
+base_url = "https://api.openai.com/v1"
+api_key_env = "OPENAI_API_KEY"
+models = ["gpt-*"]          # glob patterns of model names this provider serves
+timeout_secs = 60           # optional, default 60
