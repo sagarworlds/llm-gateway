@@ -1,4 +1,7 @@
 //! Minimal glob matching for model names (`*` is the only wildcard).
+//!
+//! Pure and I/O-free; lives in core because pricing and routing both match
+//! model names against patterns.
 
 /// Returns whether `text` matches `pattern`, where `*` matches any run of
 /// characters (including none). Matching is case-sensitive.

@@ -7,12 +7,12 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use futures::stream::BoxStream;
 use futures::StreamExt;
+use gateway_core::glob::glob_match;
 use gateway_core::{
     ChatChunk, ChatRequest, ChatResponse, ChatStream, LlmProvider, ProviderError, Role, Usage,
 };
 use serde::Deserialize;
 
-use crate::glob::glob_match;
 use crate::http::{from_status, from_transport_error};
 use crate::sse::SseDecoder;
 

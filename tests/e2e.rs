@@ -1,4 +1,4 @@
-//! End-to-end tests for Phase 1 (pass-through proxy).
+//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter).
 //!
 //! Each test starts the real `gateway-server` binary (so config loading and
 //! the composition root are exercised) against a wiremock "OpenAI" upstream.
@@ -16,6 +16,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 const GATEWAY_KEY: &str = "gw-test-key";
 const UPSTREAM_KEY: &str = "sk-upstream-test";
+const ADMIN_KEY: &str = "admin-test-key";
 
 const COMPLETION: &str = include_str!("fixtures/chat_completion.json");
 const STREAM: &str = include_str!("fixtures/chat_stream.sse");
@@ -26,6 +27,8 @@ const ERROR_503: &str = include_str!("fixtures/upstream_error_503.json");
 struct TestGateway {
     base: String,
     config_path: PathBuf,
+    /// Extra files to delete on drop (the usage database and its WAL files).
+    scratch_files: Vec<PathBuf>,
     _child: Child,
     http: reqwest::Client,
 }
@@ -34,10 +37,13 @@ impl Drop for TestGateway {
     fn drop(&mut self) {
         // Best effort: the temp config holds no secrets (keys come from env).
         let _ = std::fs::remove_file(&self.config_path);
+        for file in &self.scratch_files {
+            let _ = std::fs::remove_file(file);
+        }
     }
 }
 
-fn config_toml(listen: &str, upstream: &str) -> String {
+fn config_toml(listen: &str, upstream: &str, extra: &str) -> String {
     format!(
         r#"
 [server]
@@ -54,6 +60,7 @@ base_url = "{upstream}/v1"
 api_key_env = "GW_TEST_UPSTREAM_KEY"
 models = ["gpt-*"]
 timeout_secs = 5
+{extra}
 "#
     )
 }
@@ -63,9 +70,9 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local addr").port()
 }
 
-fn write_config(listen: &str, upstream: &str) -> PathBuf {
+fn write_config(listen: &str, upstream: &str, extra: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("gw-e2e-{}.toml", uuid::Uuid::new_v4()));
-    std::fs::write(&path, config_toml(listen, upstream)).expect("write config");
+    std::fs::write(&path, config_toml(listen, upstream, extra)).expect("write config");
     path
 }
 
@@ -74,6 +81,7 @@ fn gateway_command(config: &PathBuf) -> Command {
     cmd.arg(config)
         .env("GW_TEST_KEY", GATEWAY_KEY)
         .env("GW_TEST_UPSTREAM_KEY", UPSTREAM_KEY)
+        .env("GW_TEST_ADMIN_KEY", ADMIN_KEY)
         .env("RUST_LOG", "warn")
         .kill_on_drop(true)
         .stdin(Stdio::null());
@@ -81,14 +89,47 @@ fn gateway_command(config: &PathBuf) -> Command {
 }
 
 async fn start_gateway(upstream: &MockServer) -> TestGateway {
+    start_gateway_with(upstream, "", vec![]).await
+}
+
+/// Starts a gateway with usage metering, an admin key and prices:
+/// 1.0 USD / 1M input tokens, 2.0 USD / 1M output tokens for `gpt-4o-mini`.
+async fn start_metered_gateway(upstream: &MockServer) -> TestGateway {
+    let db = std::env::temp_dir().join(format!("gw-e2e-{}.db", uuid::Uuid::new_v4()));
+    let extra = format!(
+        r#"
+[usage]
+sqlite_path = "{}"
+
+[admin]
+api_key_env = "GW_TEST_ADMIN_KEY"
+
+[pricing]
+"openai/gpt-4o-mini" = {{ input = 1.0, output = 2.0 }}
+"#,
+        db.display()
+    );
+    let scratch = ["", "-wal", "-shm"]
+        .iter()
+        .map(|suffix| PathBuf::from(format!("{}{suffix}", db.display())))
+        .collect();
+    start_gateway_with(upstream, &extra, scratch).await
+}
+
+async fn start_gateway_with(
+    upstream: &MockServer,
+    extra_config: &str,
+    scratch_files: Vec<PathBuf>,
+) -> TestGateway {
     let listen = format!("127.0.0.1:{}", free_port());
-    let config_path = write_config(&listen, &upstream.uri());
+    let config_path = write_config(&listen, &upstream.uri(), extra_config);
     let child = gateway_command(&config_path)
         .spawn()
         .expect("spawn gateway binary");
     let gw = TestGateway {
         base: format!("http://{listen}"),
         config_path,
+        scratch_files,
         _child: child,
         http: reqwest::Client::new(),
     };
@@ -113,6 +154,16 @@ impl TestGateway {
             .http
             .post(format!("{}/v1/chat/completions", self.base))
             .json(&body);
+        if let Some(key) = key {
+            req = req.bearer_auth(key);
+        }
+        req.send().await.expect("gateway reachable")
+    }
+}
+
+impl TestGateway {
+    async fn admin_usage(&self, key: Option<&str>, query: &str) -> reqwest::Response {
+        let mut req = self.http.get(format!("{}/admin/usage{query}", self.base));
         if let Some(key) = key {
             req = req.bearer_auth(key);
         }
@@ -372,7 +423,7 @@ async fn malformed_requests_return_400_invalid_request_error() {
 
 #[tokio::test]
 async fn invalid_config_exits_non_zero_with_clear_message() {
-    let config = write_config("127.0.0.1:0", "http://127.0.0.1:1");
+    let config = write_config("127.0.0.1:0", "http://127.0.0.1:1", "");
     let output = gateway_command(&config)
         .env_remove("GW_TEST_KEY")
         .output()
@@ -383,4 +434,153 @@ async fn invalid_config_exits_non_zero_with_clear_message() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("GW_TEST_KEY"), "stderr was: {stderr}");
+}
+
+// ---- Phase 2: usage meter ------------------------------------------------
+
+/// Token counts in the fixtures: non-streaming 9 in / 7 out, streaming 5 in / 2 out.
+async fn mock_metered_upstream(upstream: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(json!({ "stream": false })))
+        .respond_with(json_response(COMPLETION))
+        .mount(upstream)
+        .await;
+    // The gateway must ask for usage itself, even if the client did not.
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(json!({
+            "stream": true,
+            "stream_options": { "include_usage": true },
+        })))
+        .respond_with(sse_response(STREAM))
+        .mount(upstream)
+        .await;
+}
+
+async fn totals(gw: &TestGateway, query: &str) -> Vec<Value> {
+    let resp = gw.admin_usage(Some(ADMIN_KEY), query).await;
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    body["totals"].as_array().expect("totals array").clone()
+}
+
+#[tokio::test]
+async fn admin_usage_totals_match_provider_token_counts() {
+    let upstream = MockServer::start().await;
+    mock_metered_upstream(&upstream).await;
+    let gw = start_metered_gateway(&upstream).await;
+
+    // N = 5 calls: 3 non-streaming, 1 streaming without stream_options, and
+    // 1 streaming where the client itself asks for usage.
+    for _ in 0..3 {
+        let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+        assert_eq!(resp.status(), 200);
+        resp.text().await.unwrap();
+    }
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(true)).await;
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap();
+    let mut with_usage = chat_body(true);
+    with_usage["stream_options"] = json!({ "include_usage": true });
+    gw.chat(Some(GATEWAY_KEY), with_usage)
+        .await
+        .text()
+        .await
+        .unwrap();
+
+    let rows = totals(&gw, "").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row["client"], "test-client");
+    assert_eq!(row["provider"], "openai");
+    // Recorded under the requested model, not the dated name the upstream echoes.
+    assert_eq!(row["model"], "gpt-4o-mini");
+    assert_eq!(row["requests"], 5);
+    assert_eq!(row["prompt_tokens"], 3 * 9 + 2 * 5);
+    assert_eq!(row["completion_tokens"], 3 * 7 + 2 * 2);
+    assert_eq!(row["total_tokens"], 62);
+    assert_eq!(row["cache_hits"], 0);
+    // (37 * 1.0 + 25 * 2.0) / 1M
+    let cost = row["cost_usd"].as_f64().unwrap();
+    assert!((cost - 87e-6).abs() < 1e-12, "cost was {cost}");
+}
+
+#[tokio::test]
+async fn stream_usage_chunk_is_hidden_unless_the_client_asked() {
+    let upstream = MockServer::start().await;
+    mock_metered_upstream(&upstream).await;
+    let gw = start_metered_gateway(&upstream).await;
+
+    let chunk_events = |body: String| -> Vec<Value> {
+        sse_data(&body)
+            .into_iter()
+            .filter(|e| e != "[DONE]")
+            .map(|e| serde_json::from_str(&e).unwrap())
+            .collect()
+    };
+
+    let plain = gw.chat(Some(GATEWAY_KEY), chat_body(true)).await;
+    let plain = chunk_events(plain.text().await.unwrap());
+    assert!(plain.iter().all(|c| c.get("usage").is_none()), "{plain:?}");
+    assert!(plain
+        .iter()
+        .all(|c| !c["choices"].as_array().unwrap().is_empty()));
+
+    let mut body = chat_body(true);
+    body["stream_options"] = json!({ "include_usage": true });
+    let asked = gw.chat(Some(GATEWAY_KEY), body).await;
+    let asked = chunk_events(asked.text().await.unwrap());
+    assert_eq!(asked.last().unwrap()["usage"]["prompt_tokens"], 5);
+}
+
+#[tokio::test]
+async fn admin_usage_requires_the_admin_key() {
+    let upstream = MockServer::start().await;
+    let gw = start_metered_gateway(&upstream).await;
+
+    // A client key must not read every client's usage.
+    for key in [None, Some("wrong"), Some(GATEWAY_KEY)] {
+        let resp = gw.admin_usage(key, "").await;
+        assert_eq!(resp.status(), 401, "key = {key:?}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "authentication_error");
+    }
+    // The admin key is not a client key either.
+    let resp = gw.chat(Some(ADMIN_KEY), chat_body(false)).await;
+    assert_eq!(resp.status(), 401);
+}
+
+#[tokio::test]
+async fn admin_usage_filters_by_client_and_time() {
+    let upstream = MockServer::start().await;
+    mock_metered_upstream(&upstream).await;
+    let gw = start_metered_gateway(&upstream).await;
+    gw.chat(Some(GATEWAY_KEY), chat_body(false))
+        .await
+        .text()
+        .await
+        .unwrap();
+
+    // Spec example shape: empty parameters mean "no filter".
+    assert_eq!(totals(&gw, "?client=&from=&to=").await.len(), 1);
+    assert_eq!(totals(&gw, "?client=test-client").await.len(), 1);
+    assert!(totals(&gw, "?client=someone-else").await.is_empty());
+    assert!(totals(&gw, "?from=2999-01-01").await.is_empty());
+    assert!(totals(&gw, "?to=2000-01-01").await.is_empty());
+    assert_eq!(totals(&gw, "?from=2000-01-01&to=2999-01-01").await.len(), 1);
+
+    let resp = gw.admin_usage(Some(ADMIN_KEY), "?from=not-a-date").await;
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn admin_endpoint_is_absent_without_usage_config() {
+    let upstream = MockServer::start().await;
+    let gw = start_gateway(&upstream).await;
+
+    let resp = gw.admin_usage(Some(ADMIN_KEY), "").await;
+    assert_eq!(resp.status(), 404);
 }

@@ -4,11 +4,13 @@
 //! as new optional trait objects on [`Gateway`].
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use futures::StreamExt;
 
 use crate::error::{GatewayError, ProviderError};
-use crate::traits::{Authenticator, RoutingPolicy};
+use crate::metering::{request_stream_usage, StreamCall, UsageMeter};
+use crate::traits::{Authenticator, LlmProvider, RoutingPolicy};
 use crate::types::{ChatRequest, ChatResponse, ChatStream, ClientId};
 
 /// Per-request identity used for log context.
@@ -28,12 +30,25 @@ pub enum GatewayOutput {
 pub struct Gateway {
     auth: Arc<dyn Authenticator>,
     router: Arc<dyn RoutingPolicy>,
+    /// `None` disables usage metering.
+    meter: Option<Arc<UsageMeter>>,
 }
 
 impl Gateway {
     /// Builds a gateway from its stages.
     pub fn new(auth: Arc<dyn Authenticator>, router: Arc<dyn RoutingPolicy>) -> Self {
-        Self { auth, router }
+        Self {
+            auth,
+            router,
+            meter: None,
+        }
+    }
+
+    /// Enables usage metering (Phase 2). Stages are added this way, rather
+    /// than through `new`, so existing callers keep working.
+    pub fn with_usage_meter(mut self, meter: Arc<UsageMeter>) -> Self {
+        self.meter = Some(meter);
+        self
     }
 
     /// Authenticates a request and builds its [`RequestContext`].
@@ -79,23 +94,64 @@ impl Gateway {
             return Err(err);
         };
 
+        let started = Instant::now();
         if req.stream {
-            let stream = provider
-                .stream(req)
-                .await
-                .map_err(|err| convert_provider_error(ctx, &req.model, err))?;
-            Ok(GatewayOutput::Stream(log_stream_errors(
-                ctx.clone(),
-                req.model.clone(),
-                stream,
-            )))
+            self.handle_stream(ctx, req, provider, started).await
         } else {
             let resp = provider
                 .complete(req)
                 .await
                 .map_err(|err| convert_provider_error(ctx, &req.model, err))?;
+            if let Some(meter) = &self.meter {
+                match resp.usage {
+                    Some(usage) => {
+                        meter
+                            .record(ctx, provider.name(), &req.model, usage, started)
+                            .await;
+                    }
+                    None => tracing::warn!(
+                        request_id = %ctx.request_id,
+                        client = %ctx.client.0,
+                        provider = provider.name(),
+                        model = %req.model,
+                        "provider response has no usage; nothing recorded"
+                    ),
+                }
+            }
             Ok(GatewayOutput::Complete(resp))
         }
+    }
+
+    async fn handle_stream(
+        &self,
+        ctx: &RequestContext,
+        req: &ChatRequest,
+        provider: Arc<dyn LlmProvider>,
+        started: Instant,
+    ) -> Result<GatewayOutput, GatewayError> {
+        // With metering on, ask the upstream to report usage in the final chunk.
+        let (upstream_req, client_wants_usage) = match &self.meter {
+            Some(_) => request_stream_usage(req),
+            None => (req.clone(), true),
+        };
+        let mut stream = provider
+            .stream(&upstream_req)
+            .await
+            .map_err(|err| convert_provider_error(ctx, &req.model, err))?;
+        if let Some(meter) = &self.meter {
+            let call = StreamCall {
+                ctx: ctx.clone(),
+                provider: provider.name().to_owned(),
+                model: req.model.clone(),
+                started,
+            };
+            stream = meter.clone().wrap_stream(stream, call, client_wants_usage);
+        }
+        Ok(GatewayOutput::Stream(log_stream_errors(
+            ctx.clone(),
+            req.model.clone(),
+            stream,
+        )))
     }
 }
 

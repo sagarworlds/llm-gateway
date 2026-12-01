@@ -2,9 +2,11 @@
 //!
 //! Concrete pipeline stages are constructed only in `main.rs`.
 
+pub mod admin;
 pub mod api_error;
 pub mod config;
 pub mod routes;
 pub mod sse;
 
+pub use admin::AdminState;
 pub use routes::router;
