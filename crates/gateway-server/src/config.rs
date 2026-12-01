@@ -46,9 +46,38 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
     /// Absent (or `enabled = false`) = response caching disabled.
     pub cache: Option<CacheConfig>,
+    /// Absent (or `enabled = false`) = PII redaction disabled.
+    pub redaction: Option<RedactionConfig>,
     /// `"provider/model"` (globs allowed) → USD per 1M tokens.
     #[serde(default)]
     pub pricing: BTreeMap<String, PriceConfig>,
+}
+
+/// `[redaction]` section.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RedactionConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Built-in pattern names; all of them when omitted.
+    #[serde(default = "default_redaction_patterns")]
+    pub patterns: Vec<String>,
+    #[serde(default)]
+    pub custom: Vec<CustomRedactionConfig>,
+}
+
+/// One `custom = [{ name, regex }]` entry.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CustomRedactionConfig {
+    pub name: String,
+    pub regex: String,
+}
+
+fn default_redaction_patterns() -> Vec<String> {
+    ["email", "phone_in", "phone_intl", "credit_card", "pan_in"]
+        .map(str::to_owned)
+        .to_vec()
 }
 
 /// `[cache]` section.
@@ -172,6 +201,22 @@ pub struct ResolvedProvider {
     pub timeout: Duration,
 }
 
+/// A custom redaction pattern, as configured.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedCustomPattern {
+    pub name: String,
+    pub regex: String,
+}
+
+/// Redaction settings. Pattern names and regexes are checked when the
+/// redactor is built at startup (a bad one stops the gateway with a clear
+/// message), which keeps that knowledge in one place.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedRedaction {
+    pub patterns: Vec<String>,
+    pub custom: Vec<ResolvedCustomPattern>,
+}
+
 /// Validated cache settings.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResolvedCache {
@@ -201,6 +246,8 @@ pub struct ResolvedConfig {
     pub pricing: Vec<ResolvedPrice>,
     /// `None` when caching is absent or disabled.
     pub cache: Option<ResolvedCache>,
+    /// `None` when redaction is absent or disabled.
+    pub redaction: Option<ResolvedRedaction>,
 }
 
 /// Reads, parses, validates and resolves the config file at `path`.
@@ -307,6 +354,20 @@ impl Config {
             usage_sqlite_path: self.usage.map(|u| u.sqlite_path),
             admin_api_key,
             pricing,
+            redaction: self
+                .redaction
+                .filter(|r| r.enabled)
+                .map(|r| ResolvedRedaction {
+                    patterns: r.patterns,
+                    custom: r
+                        .custom
+                        .into_iter()
+                        .map(|c| ResolvedCustomPattern {
+                            name: c.name,
+                            regex: c.regex,
+                        })
+                        .collect(),
+                }),
             cache: self.cache.filter(|c| c.enabled).map(|c| ResolvedCache {
                 max_entries: c.max_entries,
                 ttl: Duration::from_secs(c.ttl_secs),
@@ -500,7 +561,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_fields_and_sections() {
-        let with_unknown_section = format!("{VALID}\n[redaction]\nenabled = true\n");
+        let with_unknown_section = format!("{VALID}\n[routing]\nrules = []\n");
         assert!(matches!(
             parse_str(&with_unknown_section),
             Err(ConfigError::Parse { .. })
@@ -688,6 +749,47 @@ mod tests {
             );
             assert!(parse_str(&text).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn redaction_defaults_to_all_builtin_patterns() {
+        let cfg = parse_str(&format!("{VALID}\n[redaction]\n")).unwrap();
+        let redaction = cfg.redaction.expect("enabled by default");
+        assert_eq!(
+            redaction.patterns,
+            ["email", "phone_in", "phone_intl", "credit_card", "pan_in"]
+        );
+        assert!(redaction.custom.is_empty());
+    }
+
+    #[test]
+    fn parses_redaction_patterns_and_custom_entries() {
+        let text = format!(
+            "{VALID}\n[redaction]\npatterns = [\"email\"]\n\
+             custom = [{{ name = \"EMPLOYEE_ID\", regex = \"EMP-\\\\d{{6}}\" }}]\n"
+        );
+        let redaction = parse_str(&text).unwrap().redaction.unwrap();
+        assert_eq!(redaction.patterns, ["email"]);
+        assert_eq!(
+            redaction.custom,
+            [ResolvedCustomPattern {
+                name: "EMPLOYEE_ID".into(),
+                regex: "EMP-\\d{6}".into()
+            }]
+        );
+    }
+
+    #[test]
+    fn redaction_is_off_when_absent_or_disabled() {
+        assert!(parse_str(VALID).unwrap().redaction.is_none());
+        let disabled = parse_str(&format!("{VALID}\n[redaction]\nenabled = false\n")).unwrap();
+        assert!(disabled.redaction.is_none());
+    }
+
+    #[test]
+    fn rejects_unknown_redaction_fields() {
+        let text = format!("{VALID}\n[redaction]\nbogus = 1\n");
+        assert!(matches!(parse_str(&text), Err(ConfigError::Parse { .. })));
     }
 
     #[test]

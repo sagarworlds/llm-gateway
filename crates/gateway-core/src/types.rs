@@ -3,6 +3,7 @@
 //! The OpenAI wire format is the external contract; adapters translate to and
 //! from these types.
 
+use std::collections::HashMap;
 use std::pin::Pin;
 
 use futures::Stream;
@@ -54,6 +55,86 @@ pub struct ChatRequest {
 pub struct Usage {
     pub prompt_tokens: u32,
     pub completion_tokens: u32,
+}
+
+/// Placeholder ↔ original-value table for ONE request.
+///
+/// Redaction registers every masked value here; restore reads it back. It is
+/// built per request (never shared) so numbering restarts at 1 for each
+/// request and one request can never restore another's values.
+#[derive(Debug, Default, Clone)]
+pub struct RedactionMap {
+    /// `<EMAIL_1>` → the original text.
+    originals: HashMap<String, String>,
+    /// The original text → its placeholder, so equal values share one.
+    placeholders: HashMap<String, String>,
+    /// Next number to hand out, per label (`EMAIL`, `PHONE`, ...).
+    counters: HashMap<String, u32>,
+}
+
+impl RedactionMap {
+    /// Returns the placeholder for `original`, creating `<LABEL_n>` on first
+    /// sight. The same value always yields the same placeholder within this
+    /// map, whichever label found it, so the model sees consistent references.
+    pub fn placeholder_for(&mut self, label: &str, original: &str) -> String {
+        if let Some(existing) = self.placeholders.get(original) {
+            return existing.clone();
+        }
+        let counter = self.counters.entry(label.to_owned()).or_insert(0);
+        *counter += 1;
+        let placeholder = format!("<{label}_{counter}>");
+        self.originals
+            .insert(placeholder.clone(), original.to_owned());
+        self.placeholders
+            .insert(original.to_owned(), placeholder.clone());
+        placeholder
+    }
+
+    /// Whether nothing was redacted.
+    pub fn is_empty(&self) -> bool {
+        self.originals.is_empty()
+    }
+
+    /// Number of distinct values redacted.
+    pub fn len(&self) -> usize {
+        self.originals.len()
+    }
+
+    /// All placeholders issued so far.
+    pub fn placeholders(&self) -> impl Iterator<Item = &str> {
+        self.originals.keys().map(String::as_str)
+    }
+
+    /// Replaces every known placeholder in `text` with its original value.
+    /// Text that merely looks like a placeholder, but was never issued, is
+    /// left untouched.
+    pub fn restore(&self, text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(open) = rest.find('<') {
+            out.push_str(&rest[..open]);
+            let tail = &rest[open..];
+            let Some(close) = tail.find('>') else {
+                // No closing bracket anywhere ahead: nothing more to restore.
+                out.push_str(tail);
+                return out;
+            };
+            match self.originals.get(&tail[..=close]) {
+                Some(original) => {
+                    out.push_str(original);
+                    rest = &tail[close + 1..];
+                }
+                None => {
+                    // Not ours; keep the `<` and rescan after it so that
+                    // `<<EMAIL_1>` still restores the inner placeholder.
+                    out.push('<');
+                    rest = &tail[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
 }
 
 /// SHA-256 digest identifying a cacheable request.
@@ -147,6 +228,30 @@ pub type ChatStream = Pin<Box<dyn Stream<Item = Result<ChatChunk, ProviderError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placeholders_are_numbered_per_label_and_stable_per_value() {
+        let mut map = RedactionMap::default();
+        assert_eq!(map.placeholder_for("EMAIL", "a@x.com"), "<EMAIL_1>");
+        assert_eq!(map.placeholder_for("EMAIL", "b@x.com"), "<EMAIL_2>");
+        assert_eq!(map.placeholder_for("PHONE", "9876543210"), "<PHONE_1>");
+        // Same value again, even under another label, keeps its placeholder.
+        assert_eq!(map.placeholder_for("EMAIL", "a@x.com"), "<EMAIL_1>");
+        assert_eq!(map.placeholder_for("OTHER", "a@x.com"), "<EMAIL_1>");
+        assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn restore_replaces_only_issued_placeholders() {
+        let mut map = RedactionMap::default();
+        map.placeholder_for("EMAIL", "a@x.com");
+        assert_eq!(
+            map.restore("mail <EMAIL_1>, <EMAIL_2>, <b> and <EMAIL_1> <<EMAIL_1>"),
+            "mail a@x.com, <EMAIL_2>, <b> and a@x.com <a@x.com"
+        );
+        assert_eq!(map.restore("no brackets"), "no brackets");
+        assert_eq!(map.restore("dangling <EMAIL"), "dangling <EMAIL");
+    }
 
     #[test]
     fn request_keeps_unknown_fields_in_extra() {

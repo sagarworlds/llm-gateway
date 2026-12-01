@@ -7,8 +7,8 @@ use async_trait::async_trait;
 
 use crate::error::{AuthError, ProviderError, RateLimited, UsageError};
 use crate::types::{
-    CacheKey, CachePreference, ChatRequest, ChatResponse, ChatStream, ClientId, Usage, UsageQuery,
-    UsageRecord, UsageTotals,
+    CacheKey, CachePreference, ChatRequest, ChatResponse, ChatStream, ClientId, RedactionMap,
+    Usage, UsageQuery, UsageRecord, UsageTotals,
 };
 
 /// An upstream LLM backend.
@@ -108,4 +108,20 @@ pub trait RateLimiter: Send + Sync {
     /// Returns [`RateLimited`], with the time to wait, if the client is over
     /// its limit. Clients with no configured limit are always admitted.
     fn check(&self, client: &ClientId) -> Result<(), RateLimited>;
+}
+
+/// Masks sensitive values before a request leaves the gateway and puts them
+/// back in the response.
+///
+/// Unlike a per-text `redact(text) -> Redacted`, redaction writes into one
+/// [`RedactionMap`] shared by every message of a request. That is what makes
+/// numbering per request and "same value, same placeholder" hold across
+/// messages (two messages would otherwise each produce `<EMAIL_1>`).
+pub trait Redactor: Send + Sync {
+    /// Returns `text` with sensitive values replaced by placeholders, each
+    /// obtained from [`RedactionMap::placeholder_for`].
+    fn redact(&self, text: &str, map: &mut RedactionMap) -> String;
+
+    /// Replaces placeholders issued into `map` with their original values.
+    fn restore(&self, text: &str, map: &RedactionMap) -> String;
 }
