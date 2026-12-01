@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use gateway_core::{ClientId, Gateway, LlmProvider, ResponseCaching, UsageMeter, UsageReader};
 use gateway_policies::{
-    ConfigPricingTable, FirstMatchRouting, MokaResponseCache, PriceEntry, Sha256KeyStrategy,
-    SqliteUsageStore, StaticKeyAuthenticator,
+    ClientLimit, ConfigPricingTable, FirstMatchRouting, GovernorRateLimiter, MokaResponseCache,
+    PriceEntry, Sha256KeyStrategy, SqliteUsageStore, StaticKeyAuthenticator,
 };
 use gateway_providers::{OpenAiProvider, OpenAiSettings};
 use gateway_server::config::{self, ProviderKind, ResolvedConfig};
@@ -95,6 +95,22 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
         Arc::new(StaticKeyAuthenticator::new(keys)),
         Arc::new(FirstMatchRouting::new(providers)),
     );
+
+    let limits: Vec<(String, ClientLimit)> = config
+        .clients
+        .iter()
+        .filter_map(|c| {
+            let limit = c.rate_limit?;
+            // Config validation guarantees non-zero values.
+            Some((
+                c.id.clone(),
+                ClientLimit::new(limit.requests_per_minute, limit.burst)?,
+            ))
+        })
+        .collect();
+    if !limits.is_empty() {
+        gateway = gateway.with_rate_limiter(Arc::new(GovernorRateLimiter::new(limits)));
+    }
 
     if let Some(cache) = &config.cache {
         gateway = gateway.with_caching(ResponseCaching::new(

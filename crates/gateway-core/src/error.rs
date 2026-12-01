@@ -28,6 +28,14 @@ pub enum AuthError {
     InvalidKey,
 }
 
+/// A client exceeded its rate limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
+#[error("rate limit exceeded, retry after {retry_after:?}")]
+pub struct RateLimited {
+    /// How long until the client's next request would be admitted.
+    pub retry_after: Duration,
+}
+
 /// Failure to store or read usage data.
 ///
 /// Storage failures never fail a user's request (they are logged at `warn`);
@@ -58,6 +66,14 @@ pub enum GatewayError {
 impl From<AuthError> for GatewayError {
     fn from(_: AuthError) -> Self {
         GatewayError::Unauthorized
+    }
+}
+
+impl From<RateLimited> for GatewayError {
+    fn from(err: RateLimited) -> Self {
+        GatewayError::RateLimited {
+            retry_after: err.retry_after,
+        }
     }
 }
 

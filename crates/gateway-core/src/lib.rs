@@ -13,12 +13,12 @@ pub mod traits;
 pub mod types;
 
 pub use caching::{CacheLookup, ResponseCaching};
-pub use error::{AuthError, GatewayError, ProviderError, UsageError};
+pub use error::{AuthError, GatewayError, ProviderError, RateLimited, UsageError};
 pub use metering::{StreamCall, UsageMeter};
 pub use pipeline::{Gateway, GatewayOutput, GatewayReply, RequestContext};
 pub use traits::{
-    Authenticator, CacheKeyStrategy, LlmProvider, PricingTable, ResponseCache, RoutingPolicy,
-    UsageReader, UsageSink,
+    Authenticator, CacheKeyStrategy, LlmProvider, PricingTable, RateLimiter, ResponseCache,
+    RoutingPolicy, UsageReader, UsageSink,
 };
 pub use types::{
     CacheKey, CachePreference, CacheStatus, ChatChunk, ChatRequest, ChatResponse, ChatStream,

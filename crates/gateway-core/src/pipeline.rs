@@ -1,6 +1,6 @@
 //! The request flow. Contains no HTTP code.
 //!
-//! Stages: authenticate → cache lookup → route → provider → cache store →
+//! Stages: authenticate → rate limit → cache lookup → route → provider → cache store →
 //! usage metering. Optional stages are `Option`al trait objects on [`Gateway`]
 //! added with `with_*` methods, so new stages never change existing callers.
 
@@ -12,7 +12,7 @@ use futures::StreamExt;
 use crate::caching::{CacheLookup, ResponseCaching};
 use crate::error::{GatewayError, ProviderError};
 use crate::metering::{request_stream_usage, StreamCall, UsageMeter};
-use crate::traits::{Authenticator, LlmProvider, RoutingPolicy};
+use crate::traits::{Authenticator, LlmProvider, RateLimiter, RoutingPolicy};
 use crate::types::{CachePreference, CacheStatus, ChatRequest, ChatResponse, ChatStream, ClientId};
 
 /// Per-request identity used for log context.
@@ -41,6 +41,8 @@ pub struct GatewayReply {
 pub struct Gateway {
     auth: Arc<dyn Authenticator>,
     router: Arc<dyn RoutingPolicy>,
+    /// `None` disables rate limiting.
+    limiter: Option<Arc<dyn RateLimiter>>,
     /// `None` disables usage metering.
     meter: Option<Arc<UsageMeter>>,
     /// `None` disables response caching.
@@ -53,9 +55,16 @@ impl Gateway {
         Self {
             auth,
             router,
+            limiter: None,
             meter: None,
             caching: None,
         }
+    }
+
+    /// Enables per-client rate limiting.
+    pub fn with_rate_limiter(mut self, limiter: Arc<dyn RateLimiter>) -> Self {
+        self.limiter = Some(limiter);
+        self
     }
 
     /// Enables response caching (non-streaming requests only).
@@ -71,27 +80,46 @@ impl Gateway {
         self
     }
 
-    /// Authenticates a request and builds its [`RequestContext`].
+    /// Authenticates a request, then charges it against the client's rate
+    /// limit, and builds its [`RequestContext`].
+    ///
+    /// Rate limiting happens here, straight after authentication and before
+    /// any parsing, caching or provider work, so over-limit requests cost the
+    /// gateway almost nothing. Requests that fail authentication consume no
+    /// client's allowance.
     ///
     /// # Errors
-    /// [`GatewayError::Unauthorized`] if the token is missing or unknown.
+    /// * [`GatewayError::Unauthorized`] if the token is missing or unknown.
+    /// * [`GatewayError::RateLimited`] if the client is over its limit.
     pub fn authenticate(
         &self,
         request_id: &str,
         bearer_token: Option<&str>,
     ) -> Result<RequestContext, GatewayError> {
-        match self.auth.authenticate(bearer_token) {
-            Ok(client) => Ok(RequestContext {
-                request_id: request_id.to_owned(),
-                client,
-                cache_preference: CachePreference::Default,
-            }),
+        let client = match self.auth.authenticate(bearer_token) {
+            Ok(client) => client,
             Err(err) => {
                 // Logged here, where it is converted; no client identity exists yet.
                 tracing::warn!(request_id, error = %err, "authentication failed");
-                Err(err.into())
+                return Err(err.into());
+            }
+        };
+        if let Some(limiter) = &self.limiter {
+            if let Err(err) = limiter.check(&client) {
+                tracing::warn!(
+                    request_id,
+                    client = %client.0,
+                    retry_after_ms = u64::try_from(err.retry_after.as_millis()).unwrap_or(u64::MAX),
+                    "rate limit exceeded"
+                );
+                return Err(err.into());
             }
         }
+        Ok(RequestContext {
+            request_id: request_id.to_owned(),
+            client,
+            cache_preference: CachePreference::Default,
+        })
     }
 
     /// Runs an authenticated request: streaming if `req.stream`, otherwise a
@@ -493,5 +521,49 @@ mod tests {
         assert!(matches!(reply.output, GatewayOutput::Stream(_)));
         assert_eq!(reply.cache, Some(CacheStatus::Miss));
         assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    }
+
+    // ---- rate limiting ----
+
+    use std::time::Duration;
+
+    use crate::error::RateLimited;
+
+    /// Admits `allowed` requests, then rejects.
+    struct Allowance(AtomicUsize);
+    impl RateLimiter for Allowance {
+        fn check(&self, _: &ClientId) -> Result<(), RateLimited> {
+            self.0
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                .map(|_| ())
+                .map_err(|_| RateLimited {
+                    retry_after: Duration::from_secs(7),
+                })
+        }
+    }
+
+    #[test]
+    fn over_limit_requests_are_rejected_with_retry_after() {
+        let gw = gateway(vec![]).with_rate_limiter(Arc::new(Allowance(AtomicUsize::new(2))));
+        assert!(gw.authenticate("r", Some("good")).is_ok());
+        assert!(gw.authenticate("r", Some("good")).is_ok());
+        match gw.authenticate("r", Some("good")) {
+            Err(GatewayError::RateLimited { retry_after }) => {
+                assert_eq!(retry_after, Duration::from_secs(7));
+            }
+            other => panic!("expected RateLimited, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn failed_authentication_does_not_consume_allowance() {
+        let gw = gateway(vec![]).with_rate_limiter(Arc::new(Allowance(AtomicUsize::new(1))));
+        for _ in 0..5 {
+            assert!(matches!(
+                gw.authenticate("r", Some("bad")),
+                Err(GatewayError::Unauthorized)
+            ));
+        }
+        assert!(gw.authenticate("r", Some("good")).is_ok());
     }
 }

@@ -15,10 +15,10 @@ OpenAI SDK's `base_url` at the gateway and keep your code unchanged. See
   config, with a `GET /admin/usage` report.
 - Response cache for non-streaming requests (in-process, TTL-bounded), with
   per-request opt-in/opt-out and an `X-Gateway-Cache: hit|miss` header.
+- Per-client rate limiting (token bucket; `429` with `Retry-After`).
 
 ## Proposed
 
-- Per-client rate limiting (token bucket, `429` with `Retry-After`).
 - PII redaction before the upstream call and restore in the response,
   including across streamed chunks.
 - Anthropic and Ollama providers, glob-based routing with ordered fallback
@@ -79,6 +79,25 @@ curl -H "Authorization: Bearer $GW_ADMIN_KEY" \
 RFC 3339 or `YYYY-MM-DD` (UTC). The response lists totals per
 client/provider/model.
 
+## Rate limiting
+
+Give a client a `rate_limit` in its `[[clients]]` entry to throttle it:
+
+```toml
+[[clients]]
+id = "resume-tailor"
+api_key_env = "GW_KEY_RESUME_TAILOR"
+rate_limit = { requests_per_minute = 60, burst = 10 }
+```
+
+Each client has its own token bucket of `burst` requests that refills at
+`requests_per_minute`. A request over the limit gets `429` with an OpenAI-style
+`rate_limit_error` body and a `Retry-After` header (whole seconds). Streaming
+and cached requests count too, and the check runs right after authentication,
+so rejected requests never reach the cache or a provider. Requests that fail
+authentication use up nobody's allowance. Clients without `rate_limit` are
+not throttled; limits are per process and reset on restart.
+
 ## Response cache
 
 With a `[cache]` section, identical non-streaming requests are answered from
@@ -99,11 +118,12 @@ cost 0 (token counts are those of the cached response).
 | Endpoint | Description |
 |---|---|
 | `GET /health` | Liveness probe, no auth. |
-| `POST /v1/chat/completions` | OpenAI chat completions. Needs `Authorization: Bearer <gateway key>`. |
+| `POST /v1/chat/completions` | OpenAI chat completions. Needs `Authorization: Bearer <gateway key>`. May return `429` (rate limited). |
 | `GET /admin/usage` | Usage totals. Needs the admin key; only exists when `[usage]` and `[admin]` are configured. |
 
 Errors use the OpenAI JSON shape (`{"error": {"message", "type", ...}}`):
-401 `authentication_error`, 400 `invalid_request_error`, 404 `model_not_found`,
+401 `authentication_error`, 429 `rate_limit_error`, 400 `invalid_request_error`,
+404 `model_not_found`,
 502 `upstream_error`, 500 `internal_error`.
 
 ## Development

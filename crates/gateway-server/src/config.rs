@@ -115,6 +115,18 @@ pub struct ServerConfig {
 pub struct ClientConfig {
     pub id: String,
     pub api_key_env: String,
+    /// Absent = this client is not rate limited.
+    pub rate_limit: Option<RateLimitConfig>,
+}
+
+/// A client's `rate_limit = { requests_per_minute, burst }`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimitConfig {
+    /// Steady refill rate of the token bucket.
+    pub requests_per_minute: u32,
+    /// Bucket size: requests admitted back-to-back before throttling starts.
+    pub burst: u32,
 }
 
 /// Supported upstream provider kinds. Anthropic and Ollama arrive in Phase 6.
@@ -146,6 +158,7 @@ fn default_timeout_secs() -> u64 {
 pub struct ResolvedClient {
     pub id: String,
     pub api_key: String,
+    pub rate_limit: Option<RateLimitConfig>,
 }
 
 /// A provider with its API key resolved from the environment.
@@ -240,7 +253,11 @@ impl Config {
             .into_iter()
             .map(|c| {
                 let api_key = require_env(env, &c.api_key_env, &format!("client `{}`", c.id))?;
-                Ok(ResolvedClient { id: c.id, api_key })
+                Ok(ResolvedClient {
+                    id: c.id,
+                    api_key,
+                    rate_limit: c.rate_limit,
+                })
             })
             .collect::<Result<Vec<_>, ConfigError>>()?;
         reject_duplicate_keys(&clients)?;
@@ -321,6 +338,14 @@ impl Config {
             }
             if !seen.insert(c.id.as_str()) {
                 return invalid(format!("duplicate client id `{}`", c.id));
+            }
+            if let Some(limit) = &c.rate_limit {
+                if limit.requests_per_minute == 0 || limit.burst == 0 {
+                    return invalid(format!(
+                        "client `{}`: rate_limit.requests_per_minute and burst must be > 0",
+                        c.id
+                    ));
+                }
             }
         }
 
@@ -630,6 +655,38 @@ mod tests {
                 matches!(parse_str(&text), Err(ConfigError::Invalid(_))),
                 "{bad}"
             );
+        }
+    }
+
+    #[test]
+    fn parses_client_rate_limits() {
+        let text = VALID.replace(
+            "api_key_env = \"GW_KEY_APP\"",
+            "api_key_env = \"GW_KEY_APP\"\nrate_limit = { requests_per_minute = 60, burst = 10 }",
+        );
+        let cfg = parse_str(&text).unwrap();
+        assert_eq!(
+            cfg.clients[0].rate_limit,
+            Some(RateLimitConfig {
+                requests_per_minute: 60,
+                burst: 10
+            })
+        );
+        assert_eq!(parse_str(VALID).unwrap().clients[0].rate_limit, None);
+    }
+
+    #[test]
+    fn rejects_zero_or_unknown_rate_limit_fields() {
+        for bad in [
+            "{ requests_per_minute = 0, burst = 10 }",
+            "{ requests_per_minute = 60, burst = 0 }",
+            "{ requests_per_minute = 60, burst = 10, extra = 1 }",
+        ] {
+            let text = VALID.replace(
+                "api_key_env = \"GW_KEY_APP\"",
+                &format!("api_key_env = \"GW_KEY_APP\"\nrate_limit = {bad}"),
+            );
+            assert!(parse_str(&text).is_err(), "{bad}");
         }
     }
 
