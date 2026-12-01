@@ -1,9 +1,10 @@
 //! The request flow. Contains no HTTP code.
 //!
-//! Stages: authenticate → rate limit → cache lookup → route → provider → cache store →
-//! usage metering. Optional stages are `Option`al trait objects on [`Gateway`]
+//! Stages: authenticate → rate limit → redact → cache lookup → route →
+//! provider → cache store → restore → usage metering. Optional stages are `Option`al trait objects on [`Gateway`]
 //! added with `with_*` methods, so new stages never change existing callers.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -12,8 +13,11 @@ use futures::StreamExt;
 use crate::caching::{CacheLookup, ResponseCaching};
 use crate::error::{GatewayError, ProviderError};
 use crate::metering::{request_stream_usage, StreamCall, UsageMeter};
-use crate::traits::{Authenticator, LlmProvider, RateLimiter, RoutingPolicy};
-use crate::types::{CachePreference, CacheStatus, ChatRequest, ChatResponse, ChatStream, ClientId};
+use crate::redaction::RedactionStage;
+use crate::traits::{Authenticator, LlmProvider, RateLimiter, Redactor, RoutingPolicy};
+use crate::types::{
+    CachePreference, CacheStatus, ChatRequest, ChatResponse, ChatStream, ClientId, RedactionMap,
+};
 
 /// Per-request identity used for log context.
 #[derive(Debug, Clone)]
@@ -47,6 +51,8 @@ pub struct Gateway {
     meter: Option<Arc<UsageMeter>>,
     /// `None` disables response caching.
     caching: Option<ResponseCaching>,
+    /// `None` disables PII redaction.
+    redaction: Option<RedactionStage>,
 }
 
 impl Gateway {
@@ -58,12 +64,20 @@ impl Gateway {
             limiter: None,
             meter: None,
             caching: None,
+            redaction: None,
         }
     }
 
     /// Enables per-client rate limiting.
     pub fn with_rate_limiter(mut self, limiter: Arc<dyn RateLimiter>) -> Self {
         self.limiter = Some(limiter);
+        self
+    }
+
+    /// Enables PII redaction: requests are masked before the cache and the
+    /// provider see them, and responses are restored on the way back.
+    pub fn with_redactor(mut self, redactor: Arc<dyn Redactor>) -> Self {
+        self.redaction = Some(RedactionStage::new(redactor));
         self
     }
 
@@ -137,11 +151,19 @@ impl Gateway {
         validate(req).inspect_err(|err| log_gateway_error(ctx, &req.model, err))?;
         let started = Instant::now();
 
+        // Mask before anything else sees the request: cache keys, providers
+        // and logs only ever handle the masked copy. The cache therefore
+        // holds masked responses (no PII at rest) and each response is
+        // restored with *this* request's map.
+        let (masked, map) = self.redact(ctx, req);
+        let req: &ChatRequest = &masked;
+
         // Streams are never cached in this version (spec §9).
         let mut store_key = None;
         if let (Some(caching), false) = (&self.caching, req.stream) {
             match caching.lookup(ctx, req).await {
                 CacheLookup::Hit(resp) => {
+                    let resp = self.restore(resp, &map);
                     if let (Some(meter), Some(usage)) = (&self.meter, resp.usage) {
                         meter
                             .record_cache_hit(ctx, &resp.provider, &req.model, usage, started)
@@ -164,18 +186,48 @@ impl Gateway {
         };
 
         let output = if req.stream {
-            self.handle_stream(ctx, req, provider, started).await?
+            self.handle_stream(ctx, req, provider, started, map).await?
         } else {
             let resp = self.handle_complete(ctx, req, provider, started).await?;
             if let (Some(caching), Some(key)) = (&self.caching, store_key) {
                 caching.store(key, &resp).await;
             }
-            GatewayOutput::Complete(resp)
+            GatewayOutput::Complete(self.restore(resp, &map))
         };
         Ok(GatewayReply {
             output,
             cache: self.caching.as_ref().map(|_| CacheStatus::Miss),
         })
+    }
+
+    /// Masks `req`, returning the masked request and its restore map. With no
+    /// redactor configured the request is borrowed unchanged.
+    fn redact<'r>(
+        &self,
+        ctx: &RequestContext,
+        req: &'r ChatRequest,
+    ) -> (Cow<'r, ChatRequest>, Arc<RedactionMap>) {
+        let Some(stage) = &self.redaction else {
+            return (Cow::Borrowed(req), Arc::new(RedactionMap::default()));
+        };
+        let (masked, map) = stage.redact_request(req);
+        if !map.is_empty() {
+            // Counts only: the values themselves must never be logged.
+            tracing::debug!(
+                request_id = %ctx.request_id,
+                client = %ctx.client.0,
+                redactions = map.len(),
+                "masked sensitive values in request"
+            );
+        }
+        (Cow::Owned(masked), Arc::new(map))
+    }
+
+    fn restore(&self, resp: ChatResponse, map: &RedactionMap) -> ChatResponse {
+        match &self.redaction {
+            Some(stage) if !map.is_empty() => stage.restore_response(resp, map),
+            _ => resp,
+        }
     }
 
     async fn handle_complete(
@@ -214,6 +266,7 @@ impl Gateway {
         req: &ChatRequest,
         provider: Arc<dyn LlmProvider>,
         started: Instant,
+        map: Arc<RedactionMap>,
     ) -> Result<GatewayOutput, GatewayError> {
         // With metering on, ask the upstream to report usage in the final chunk.
         let (upstream_req, client_wants_usage) = match &self.meter {
@@ -224,6 +277,10 @@ impl Gateway {
             .stream(&upstream_req)
             .await
             .map_err(|err| convert_provider_error(ctx, &req.model, err))?;
+        // Restore innermost so metering and logging see the final text flow.
+        if let Some(stage) = &self.redaction {
+            stream = stage.restore_stream(stream, map);
+        }
         if let Some(meter) = &self.meter {
             let call = StreamCall {
                 ctx: ctx.clone(),
@@ -565,5 +622,176 @@ mod tests {
             ));
         }
         assert!(gw.authenticate("r", Some("good")).is_ok());
+    }
+
+    // ---- redaction ----
+
+    struct SecretRedactor;
+    impl Redactor for SecretRedactor {
+        fn redact(&self, text: &str, map: &mut RedactionMap) -> String {
+            if text.contains("secret@x.com") {
+                text.replace(
+                    "secret@x.com",
+                    &map.placeholder_for("EMAIL", "secret@x.com"),
+                )
+            } else {
+                text.to_owned()
+            }
+        }
+        fn restore(&self, text: &str, map: &RedactionMap) -> String {
+            map.restore(text)
+        }
+    }
+
+    /// Echoes the last message; records what the provider actually received.
+    #[derive(Default)]
+    struct SpyEcho {
+        seen: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl LlmProvider for SpyEcho {
+        fn name(&self) -> &str {
+            "spy"
+        }
+        fn supports_model(&self, _: &str) -> bool {
+            true
+        }
+        async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+            let text = req.messages.last().unwrap().content.clone();
+            self.seen.lock().unwrap().push(text.clone());
+            Ok(ChatResponse {
+                id: "1".into(),
+                model: "m".into(),
+                provider: "spy".into(),
+                content: format!("echo: {text}"),
+                finish_reason: Some("stop".into()),
+                usage: None,
+            })
+        }
+        async fn stream(&self, req: &ChatRequest) -> Result<ChatStream, ProviderError> {
+            let text = format!("echo: {}", req.messages.last().unwrap().content);
+            self.seen.lock().unwrap().push(text.clone());
+            // Three characters per chunk guarantees the placeholder is split.
+            let chars: Vec<char> = text.chars().collect();
+            let items: Vec<Result<ChatChunk, ProviderError>> = chars
+                .chunks(3)
+                .map(|c| {
+                    Ok(ChatChunk {
+                        content: Some(c.iter().collect()),
+                        ..Default::default()
+                    })
+                })
+                .collect();
+            Ok(Box::pin(futures::stream::iter(items)))
+        }
+    }
+
+    fn secret_request(stream: bool) -> ChatRequest {
+        let mut req = request(stream);
+        req.messages[0].content = "mail secret@x.com now".into();
+        req
+    }
+
+    #[tokio::test]
+    async fn provider_sees_only_masked_text_and_client_gets_originals() {
+        let spy = Arc::new(SpyEcho::default());
+        let gw = gateway(vec![spy.clone()]).with_redactor(Arc::new(SecretRedactor));
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+
+        let reply = gw.handle(&ctx, &secret_request(false)).await.unwrap();
+        let GatewayOutput::Complete(resp) = reply.output else {
+            panic!("expected a complete response");
+        };
+        assert_eq!(resp.content, "echo: mail secret@x.com now");
+        assert_eq!(spy.seen.lock().unwrap().as_slice(), ["mail <EMAIL_1> now"]);
+    }
+
+    #[tokio::test]
+    async fn streamed_responses_are_restored_even_when_chunks_split_placeholders() {
+        let spy = Arc::new(SpyEcho::default());
+        let gw = gateway(vec![spy.clone()]).with_redactor(Arc::new(SecretRedactor));
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+
+        let reply = gw.handle(&ctx, &secret_request(true)).await.unwrap();
+        let GatewayOutput::Stream(stream) = reply.output else {
+            panic!("expected a stream");
+        };
+        let text: String = stream
+            .map(|c| c.unwrap().content.unwrap_or_default())
+            .collect::<Vec<_>>()
+            .await
+            .concat();
+        assert_eq!(text, "echo: mail secret@x.com now");
+        assert_eq!(
+            spy.seen.lock().unwrap().as_slice(),
+            ["echo: mail <EMAIL_1> now"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_holds_masked_responses_and_restores_per_request() {
+        // Two requests that differ only in the sensitive value mask to the
+        // same text, so the second is a cache hit, restored with its own value.
+        struct AnyEmail;
+        impl Redactor for AnyEmail {
+            fn redact(&self, text: &str, map: &mut RedactionMap) -> String {
+                let mut out = text.to_owned();
+                for value in ["a@x.com", "b@y.org"] {
+                    // Register only values actually present, as a real
+                    // redactor does, so numbering restarts per request.
+                    if out.contains(value) {
+                        out = out.replace(value, &map.placeholder_for("EMAIL", value));
+                    }
+                }
+                out
+            }
+            fn restore(&self, text: &str, map: &RedactionMap) -> String {
+                map.restore(text)
+            }
+        }
+        /// Keys on the (masked) message text, like the real strategy.
+        struct ContentKey;
+        impl CacheKeyStrategy for ContentKey {
+            fn key_for(
+                &self,
+                req: &ChatRequest,
+                _: &ClientId,
+                _: CachePreference,
+            ) -> Option<CacheKey> {
+                use std::hash::{Hash, Hasher};
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                req.messages
+                    .iter()
+                    .for_each(|m| m.content.hash(&mut hasher));
+                let mut key = [0u8; 32];
+                key[..8].copy_from_slice(&hasher.finish().to_be_bytes());
+                Some(CacheKey(key))
+            }
+        }
+        let spy = Arc::new(SpyEcho::default());
+        let gw = gateway(vec![spy.clone()])
+            .with_redactor(Arc::new(AnyEmail))
+            .with_caching(ResponseCaching::new(
+                Arc::new(MapCache::default()),
+                Arc::new(ContentKey),
+            ));
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+
+        let content = |reply: GatewayReply| match reply.output {
+            GatewayOutput::Complete(r) => r.content,
+            GatewayOutput::Stream(_) => panic!("expected complete"),
+        };
+        let mut first = request(false);
+        first.messages[0].content = "to a@x.com".into();
+        let mut second = request(false);
+        second.messages[0].content = "to b@y.org".into();
+
+        let first = gw.handle(&ctx, &first).await.unwrap();
+        assert_eq!(first.cache, Some(CacheStatus::Miss));
+        assert_eq!(content(first), "echo: to a@x.com");
+        let second = gw.handle(&ctx, &second).await.unwrap();
+        assert_eq!(second.cache, Some(CacheStatus::Hit));
+        assert_eq!(content(second), "echo: to b@y.org");
+        assert_eq!(spy.seen.lock().unwrap().len(), 1);
     }
 }

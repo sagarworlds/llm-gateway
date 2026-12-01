@@ -46,3 +46,13 @@ enabled = true
 max_entries = 10_000
 ttl_secs = 3600
 only_deterministic = true   # cache only when temperature == 0 or header X-Gateway-Cache: on
+
+# --- PII redaction ------------------------------------------------------------
+# Mask sensitive values before they reach the cache or a provider, and restore
+# them in the response. Omit [redaction] (or set enabled = false) to disable.
+[redaction]
+enabled = true
+# Built-ins: email, phone_in, phone_intl, credit_card, pan_in (all when omitted).
+patterns = ["email", "phone_in", "phone_intl", "credit_card", "pan_in"]
+# Your own patterns: `name` becomes the placeholder label, e.g. <EMPLOYEE_ID_1>.
+custom = [{ name = "EMPLOYEE_ID", regex = "EMP-\\d{6}" }]

@@ -617,9 +617,11 @@ dependencies = [
  "gateway-core",
  "governor",
  "moka",
+ "regex",
  "serde_json",
  "sha2",
  "sqlx",
+ "thiserror",
  "tokio",
  "tracing",
 ]

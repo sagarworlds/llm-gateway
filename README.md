@@ -16,11 +16,12 @@ OpenAI SDK's `base_url` at the gateway and keep your code unchanged. See
 - Response cache for non-streaming requests (in-process, TTL-bounded), with
   per-request opt-in/opt-out and an `X-Gateway-Cache: hit|miss` header.
 - Per-client rate limiting (token bucket; `429` with `Retry-After`).
+- PII redaction: emails, phone numbers, card numbers, PANs and custom
+  patterns are masked before the upstream call and restored in the response,
+  streamed or not.
 
 ## Proposed
 
-- PII redaction before the upstream call and restore in the response,
-  including across streamed chunks.
 - Anthropic and Ollama providers, glob-based routing with ordered fallback
   when a provider fails, and an `X-Gateway-Provider` response header.
 - Hardening: graceful shutdown, request timeouts, body size limit, JSON logs
@@ -78,6 +79,43 @@ curl -H "Authorization: Bearer $GW_ADMIN_KEY" \
 `client`, `from` (inclusive) and `to` (exclusive) are optional; times are
 RFC 3339 or `YYYY-MM-DD` (UTC). The response lists totals per
 client/provider/model.
+
+## PII redaction
+
+With a `[redaction]` section, sensitive values in message contents are
+replaced by placeholders before the request reaches the cache or any
+provider, and put back in the response:
+
+```text
+client sends   Mail alice@example.com or call +91 98765 43210
+provider sees  Mail <EMAIL_1> or call <PHONE_1>
+client gets    (the provider's reply, with <EMAIL_1> / <PHONE_1> restored)
+```
+
+Placeholders are numbered per request and the same value always gets the same
+placeholder within a request, so the model can still refer to "<EMAIL_1>"
+consistently. Restoration also works on streamed responses, even when a
+placeholder is split across chunks.
+
+Built-in patterns (`patterns`, all enabled when omitted): `email`,
+`phone_in` (Indian mobile numbers), `phone_intl` (`+` country-code numbers),
+`credit_card` (13-19 digits that pass the Luhn checksum) and `pan_in` (Indian
+PAN). Add your own with `custom = [{ name = "EMPLOYEE_ID", regex = "EMP-\\d{6}" }]`;
+`name` (upper-case letters, digits, `_`) becomes the placeholder label. An
+unknown pattern name or an invalid regex stops startup with a clear message.
+
+Things to know:
+
+- This is pattern matching, not a guarantee: names, addresses and anything
+  that does not match a pattern are sent as written.
+- Only message `content` is redacted, not other request fields.
+- The cache stores *masked* responses and restores each request's own values,
+  so it holds no PII at rest; two requests that differ only in a masked value
+  can share a cache entry.
+- Original values are never logged (debug logs record only how many values
+  were masked).
+- A model may rewrite or drop a placeholder in its reply; a rewritten one is
+  returned as the model wrote it.
 
 ## Rate limiting
 

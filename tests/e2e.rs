@@ -1,4 +1,4 @@
-//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter), Phase 3 (response cache) and Phase 4 (rate limiter).
+//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter), Phase 3 (response cache) and Phase 4 (rate limiter) and Phase 5 (PII redaction).
 //!
 //! Each test starts the real `gateway-server` binary (so config loading and
 //! the composition root are exercised) against a wiremock "OpenAI" upstream.
@@ -922,4 +922,336 @@ async fn clients_without_a_rate_limit_are_never_throttled() {
         let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
         assert_eq!(resp.status(), 200);
     }
+}
+
+// ---- Phase 5: PII redaction ----------------------------------------------
+
+const REDACTION_CONFIG: &str = r#"
+[redaction]
+custom = [{ name = "EMPLOYEE_ID", regex = "EMP-\\d{6}" }]
+"#;
+
+const EMAIL: &str = "alice.smith@example.com";
+const OTHER_EMAIL: &str = "bob@example.org";
+const PHONE: &str = "+91 98765 43210";
+const CARD: &str = "4111 1111 1111 1111";
+const PAN: &str = "ABCDE1234F";
+const EMPLOYEE: &str = "EMP-123456";
+
+/// Every sensitive value used in these tests.
+const SECRETS: [&str; 6] = [EMAIL, OTHER_EMAIL, PHONE, CARD, PAN, EMPLOYEE];
+
+fn sensitive_user_message() -> String {
+    format!(
+        "My phone is {PHONE}, card {CARD}, PAN {PAN}, employee {EMPLOYEE}. \
+         Email {EMAIL} again, or {OTHER_EMAIL}."
+    )
+}
+
+fn sensitive_body(stream: bool) -> Value {
+    json!({
+        "model": "gpt-4o-mini",
+        "stream": stream,
+        "messages": [
+            { "role": "system", "content": format!("Be brief. Support contact: {EMAIL}") },
+            { "role": "user", "content": sensitive_user_message() },
+        ],
+    })
+}
+
+/// A fake upstream that answers `echo: <last message>`, so any placeholder it
+/// was sent comes straight back. Streamed replies are cut into 3-character
+/// chunks, which splits every placeholder across chunks.
+struct EchoUpstream;
+
+impl wiremock::Respond for EchoUpstream {
+    fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+        let body: Value = serde_json::from_slice(&request.body).expect("JSON request");
+        let last = body["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .and_then(|m| m["content"].as_str())
+            .expect("last message");
+        let text = format!("echo: {last}");
+
+        if body["stream"] != json!(true) {
+            let reply = json!({
+                "id": "chatcmpl-echo",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "gpt-4o-mini",
+                "choices": [{
+                    "index": 0,
+                    "message": { "role": "assistant", "content": text },
+                    "finish_reason": "stop",
+                }],
+                "usage": { "prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2 },
+            });
+            return json_response(&reply.to_string());
+        }
+
+        let event = |delta: Value, finish: Value| {
+            let chunk = json!({
+                "id": "chatcmpl-echo",
+                "object": "chat.completion.chunk",
+                "created": 1,
+                "model": "gpt-4o-mini",
+                "choices": [{ "index": 0, "delta": delta, "finish_reason": finish }],
+            });
+            format!("data: {chunk}\n\n")
+        };
+        let chars: Vec<char> = text.chars().collect();
+        let mut sse = event(json!({ "role": "assistant", "content": "" }), Value::Null);
+        for piece in chars.chunks(3) {
+            let content: String = piece.iter().collect();
+            sse.push_str(&event(json!({ "content": content }), Value::Null));
+        }
+        sse.push_str(&event(json!({}), json!("stop")));
+        sse.push_str("data: [DONE]\n\n");
+        sse_response(&sse)
+    }
+}
+
+async fn mock_echo_upstream(upstream: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(EchoUpstream)
+        .mount(upstream)
+        .await;
+}
+
+/// Everything the upstream received, as text.
+async fn upstream_bodies(upstream: &MockServer) -> Vec<String> {
+    upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+        .collect()
+}
+
+fn assert_no_secrets(text: &str, context: &str) {
+    for secret in SECRETS {
+        assert!(
+            !text.contains(secret),
+            "{context} leaked `{secret}`: {text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn upstream_never_sees_original_values_and_client_gets_them_restored() {
+    let upstream = MockServer::start().await;
+    mock_echo_upstream(&upstream).await;
+    let gw = start_gateway_with(&upstream, REDACTION_CONFIG, vec![]).await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), sensitive_body(false)).await;
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+
+    // The client sees the originals again.
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        format!("echo: {}", sensitive_user_message())
+    );
+
+    // The upstream saw only placeholders, numbered per request, with the same
+    // value mapped to the same placeholder across messages.
+    let sent = upstream_bodies(&upstream).await;
+    assert_eq!(sent.len(), 1);
+    assert_no_secrets(&sent[0], "upstream request");
+    let request: Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(
+        request["messages"][0]["content"],
+        "Be brief. Support contact: <EMAIL_1>"
+    );
+    assert_eq!(
+        request["messages"][1]["content"],
+        "My phone is <PHONE_1>, card <CREDIT_CARD_1>, PAN <PAN_1>, \
+         employee <EMPLOYEE_ID_1>. Email <EMAIL_1> again, or <EMAIL_2>."
+    );
+}
+
+#[tokio::test]
+async fn streamed_responses_are_restored_when_chunks_split_placeholders() {
+    let upstream = MockServer::start().await;
+    mock_echo_upstream(&upstream).await;
+    let gw = start_gateway_with(&upstream, REDACTION_CONFIG, vec![]).await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), sensitive_body(true)).await;
+    assert_eq!(resp.status(), 200);
+    let events = sse_data(&resp.text().await.unwrap());
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+
+    let chunks: Vec<Value> = events[..events.len() - 1]
+        .iter()
+        .map(|e| serde_json::from_str(e).expect("chunk is JSON"))
+        .collect();
+    let text: String = chunks
+        .iter()
+        .filter_map(|c| c["choices"][0]["delta"]["content"].as_str())
+        .collect();
+    assert_eq!(text, format!("echo: {}", sensitive_user_message()));
+    assert_eq!(
+        chunks.last().unwrap()["choices"][0]["finish_reason"],
+        "stop"
+    );
+
+    let sent = upstream_bodies(&upstream).await;
+    assert_no_secrets(&sent[0], "upstream request");
+}
+
+#[tokio::test]
+async fn text_without_sensitive_values_passes_through_unchanged() {
+    let upstream = MockServer::start().await;
+    mock_echo_upstream(&upstream).await;
+    let gw = start_gateway_with(&upstream, REDACTION_CONFIG, vec![]).await;
+
+    let mut body = chat_body(false);
+    body["messages"][0]["content"] = json!("Use <b>bold</b>, order 12345, 2 < 3");
+    let resp = gw.chat(Some(GATEWAY_KEY), body).await;
+
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "echo: Use <b>bold</b>, order 12345, 2 < 3"
+    );
+}
+
+#[tokio::test]
+async fn without_a_redaction_section_values_are_sent_as_is() {
+    let upstream = MockServer::start().await;
+    mock_echo_upstream(&upstream).await;
+    let gw = start_gateway(&upstream).await;
+
+    gw.chat(Some(GATEWAY_KEY), sensitive_body(false)).await;
+    let sent = upstream_bodies(&upstream).await;
+    assert!(sent[0].contains(EMAIL), "control: redaction is opt-in");
+}
+
+#[tokio::test]
+async fn cache_stores_masked_responses_and_restores_each_requests_own_values() {
+    let upstream = MockServer::start().await;
+    mock_echo_upstream(&upstream).await;
+    let gw = start_gateway_with(
+        &upstream,
+        &format!("{REDACTION_CONFIG}{CACHE_CONFIG}"),
+        vec![],
+    )
+    .await;
+
+    // Same text apart from the address, so both mask to the same request.
+    let ask = |email: &str| {
+        let mut body = deterministic_body(false);
+        body["messages"][0]["content"] = json!(format!("Write to {email}"));
+        body
+    };
+
+    let first = gw.chat(Some(GATEWAY_KEY), ask(EMAIL)).await;
+    assert_eq!(cache_header(&first).as_deref(), Some("miss"));
+    let first: Value = first.json().await.unwrap();
+    assert_eq!(
+        first["choices"][0]["message"]["content"],
+        format!("echo: Write to {EMAIL}")
+    );
+
+    let second = gw.chat(Some(GATEWAY_KEY), ask(OTHER_EMAIL)).await;
+    assert_eq!(cache_header(&second).as_deref(), Some("hit"));
+    let second: Value = second.json().await.unwrap();
+    // Restored with the second request's own value, never the first one's.
+    assert_eq!(
+        second["choices"][0]["message"]["content"],
+        format!("echo: Write to {OTHER_EMAIL}")
+    );
+
+    let sent = upstream_bodies(&upstream).await;
+    assert_eq!(sent.len(), 1, "the second request was served from cache");
+    assert_no_secrets(&sent[0], "upstream request");
+}
+
+#[tokio::test]
+async fn invalid_redaction_config_stops_startup_with_a_clear_message() {
+    for (extra, expected) in [
+        ("[redaction]\npatterns = [\"ssn\"]\n", "ssn"),
+        (
+            "[redaction]\ncustom = [{ name = \"EMPLOYEE_ID\", regex = \"EMP-(\" }]\n",
+            "EMPLOYEE_ID",
+        ),
+        (
+            "[redaction]\ncustom = [{ name = \"lower\", regex = \"x\" }]\n",
+            "lower",
+        ),
+    ] {
+        let config = write_config("127.0.0.1:0", "http://127.0.0.1:1", "", extra);
+        let output = gateway_command(&config)
+            .output()
+            .await
+            .expect("run gateway binary");
+        let _ = std::fs::remove_file(&config);
+
+        assert!(!output.status.success(), "{extra}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("[redaction]"), "stderr was: {stderr}");
+        assert!(stderr.contains(expected), "stderr was: {stderr}");
+    }
+}
+
+#[tokio::test]
+async fn logs_never_contain_original_values() {
+    let upstream = MockServer::start().await;
+    mock_echo_upstream(&upstream).await;
+
+    let listen = format!("127.0.0.1:{}", free_port());
+    let config = write_config(&listen, &upstream.uri(), "", REDACTION_CONFIG);
+    let mut child = gateway_command(&config)
+        .env("RUST_LOG", "debug")
+        // `tracing` logs to stdout; capture stderr too so nothing is missed.
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gateway binary");
+
+    let http = reqwest::Client::new();
+    let mut ready = false;
+    for _ in 0..100 {
+        if http
+            .get(format!("http://{listen}/health"))
+            .send()
+            .await
+            .is_ok()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(ready, "gateway did not become healthy");
+
+    for stream in [false, true] {
+        let resp = http
+            .post(format!("http://{listen}/v1/chat/completions"))
+            .bearer_auth(GATEWAY_KEY)
+            .json(&sensitive_body(stream))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        resp.text().await.unwrap();
+    }
+
+    child.kill().await.expect("stop gateway");
+    let output = child.wait_with_output().await.expect("collect output");
+    let _ = std::fs::remove_file(&config);
+
+    let logs = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        logs.contains("masked sensitive values"),
+        "expected the debug line: {logs}"
+    );
+    assert_no_secrets(&logs, "log output");
 }

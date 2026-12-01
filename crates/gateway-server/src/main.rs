@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use gateway_core::{ClientId, Gateway, LlmProvider, ResponseCaching, UsageMeter, UsageReader};
 use gateway_policies::{
-    ClientLimit, ConfigPricingTable, FirstMatchRouting, GovernorRateLimiter, MokaResponseCache,
-    PriceEntry, Sha256KeyStrategy, SqliteUsageStore, StaticKeyAuthenticator,
+    ClientLimit, ConfigPricingTable, CustomPattern, FirstMatchRouting, GovernorRateLimiter,
+    MokaResponseCache, PriceEntry, RegexRedactor, Sha256KeyStrategy, SqliteUsageStore,
+    StaticKeyAuthenticator,
 };
 use gateway_providers::{OpenAiProvider, OpenAiSettings};
 use gateway_server::config::{self, ProviderKind, ResolvedConfig};
@@ -110,6 +111,20 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
         .collect();
     if !limits.is_empty() {
         gateway = gateway.with_rate_limiter(Arc::new(GovernorRateLimiter::new(limits)));
+    }
+
+    if let Some(redaction) = &config.redaction {
+        let custom: Vec<CustomPattern> = redaction
+            .custom
+            .iter()
+            .map(|c| CustomPattern {
+                name: c.name.clone(),
+                regex: c.regex.clone(),
+            })
+            .collect();
+        let redactor = RegexRedactor::new(&redaction.patterns, &custom)
+            .map_err(|e| format!("invalid [redaction] config: {e}"))?;
+        gateway = gateway.with_redactor(Arc::new(redactor));
     }
 
     if let Some(cache) = &config.cache {
