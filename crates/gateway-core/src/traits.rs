@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::error::{AuthError, ProviderError, UsageError};
+use crate::error::{AuthError, ProviderError, RateLimited, UsageError};
 use crate::types::{
     CacheKey, CachePreference, ChatRequest, ChatResponse, ChatStream, ClientId, Usage, UsageQuery,
     UsageRecord, UsageTotals,
@@ -98,4 +98,14 @@ pub trait CacheKeyStrategy: Send + Sync {
         client: &ClientId,
         preference: CachePreference,
     ) -> Option<CacheKey>;
+}
+
+/// Admits or rejects a request from a client, based on its recent traffic.
+pub trait RateLimiter: Send + Sync {
+    /// Consumes one request's worth of the client's allowance.
+    ///
+    /// # Errors
+    /// Returns [`RateLimited`], with the time to wait, if the client is over
+    /// its limit. Clients with no configured limit are always admitted.
+    fn check(&self, client: &ClientId) -> Result<(), RateLimited>;
 }

@@ -9,6 +9,9 @@ listen = "0.0.0.0:8080"
 [[clients]]
 id = "resume-tailor"
 api_key_env = "GW_KEY_RESUME_TAILOR"
+# Optional token bucket: `burst` requests at once, refilling at this rate.
+# Omit to leave the client unthrottled.
+rate_limit = { requests_per_minute = 60, burst = 10 }
 
 # Upstream providers. Only kind = "openai" is supported for now.
 [[providers]]

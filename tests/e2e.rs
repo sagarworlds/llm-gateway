@@ -1,4 +1,4 @@
-//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter) and Phase 3 (response cache).
+//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter), Phase 3 (response cache) and Phase 4 (rate limiter).
 //!
 //! Each test starts the real `gateway-server` binary (so config loading and
 //! the composition root are exercised) against a wiremock "OpenAI" upstream.
@@ -17,6 +17,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 const GATEWAY_KEY: &str = "gw-test-key";
 const UPSTREAM_KEY: &str = "sk-upstream-test";
 const ADMIN_KEY: &str = "admin-test-key";
+const OTHER_KEY: &str = "gw-other-key";
 
 const COMPLETION: &str = include_str!("fixtures/chat_completion.json");
 const STREAM: &str = include_str!("fixtures/chat_stream.sse");
@@ -43,7 +44,7 @@ impl Drop for TestGateway {
     }
 }
 
-fn config_toml(listen: &str, upstream: &str, extra: &str) -> String {
+fn config_toml(listen: &str, upstream: &str, client_extra: &str, extra: &str) -> String {
     format!(
         r#"
 [server]
@@ -52,6 +53,7 @@ listen = "{listen}"
 [[clients]]
 id = "test-client"
 api_key_env = "GW_TEST_KEY"
+{client_extra}
 
 [[providers]]
 name = "openai"
@@ -70,9 +72,10 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local addr").port()
 }
 
-fn write_config(listen: &str, upstream: &str, extra: &str) -> PathBuf {
+fn write_config(listen: &str, upstream: &str, client_extra: &str, extra: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("gw-e2e-{}.toml", uuid::Uuid::new_v4()));
-    std::fs::write(&path, config_toml(listen, upstream, extra)).expect("write config");
+    std::fs::write(&path, config_toml(listen, upstream, client_extra, extra))
+        .expect("write config");
     path
 }
 
@@ -82,6 +85,7 @@ fn gateway_command(config: &PathBuf) -> Command {
         .env("GW_TEST_KEY", GATEWAY_KEY)
         .env("GW_TEST_UPSTREAM_KEY", UPSTREAM_KEY)
         .env("GW_TEST_ADMIN_KEY", ADMIN_KEY)
+        .env("GW_TEST_KEY_OTHER", OTHER_KEY)
         .env("RUST_LOG", "warn")
         .kill_on_drop(true)
         .stdin(Stdio::null());
@@ -127,8 +131,19 @@ async fn start_gateway_with(
     extra_config: &str,
     scratch_files: Vec<PathBuf>,
 ) -> TestGateway {
+    start_gateway_full(upstream, "", extra_config, scratch_files).await
+}
+
+/// `client_extra` is added to the `test-client` entry (e.g. a `rate_limit`);
+/// `extra_config` is appended after the provider (extra tables, more clients).
+async fn start_gateway_full(
+    upstream: &MockServer,
+    client_extra: &str,
+    extra_config: &str,
+    scratch_files: Vec<PathBuf>,
+) -> TestGateway {
     let listen = format!("127.0.0.1:{}", free_port());
-    let config_path = write_config(&listen, &upstream.uri(), extra_config);
+    let config_path = write_config(&listen, &upstream.uri(), client_extra, extra_config);
     let child = gateway_command(&config_path)
         .spawn()
         .expect("spawn gateway binary");
@@ -441,7 +456,7 @@ async fn malformed_requests_return_400_invalid_request_error() {
 
 #[tokio::test]
 async fn invalid_config_exits_non_zero_with_clear_message() {
-    let config = write_config("127.0.0.1:0", "http://127.0.0.1:1", "");
+    let config = write_config("127.0.0.1:0", "http://127.0.0.1:1", "", "");
     let output = gateway_command(&config)
         .env_remove("GW_TEST_KEY")
         .output()
@@ -792,4 +807,119 @@ async fn cache_hits_are_recorded_in_usage_at_zero_cost() {
     assert_eq!(row["completion_tokens"], 21);
     let cost = row["cost_usd"].as_f64().unwrap();
     assert!((cost - 23e-6).abs() < 1e-12, "cost was {cost}");
+}
+
+// ---- Phase 4: rate limiter -----------------------------------------------
+
+const BURST: usize = 3;
+
+/// `test-client` may burst 3 requests, then is throttled; it refills at only
+/// 1 request/minute, so nothing refills while a test runs. A second client,
+/// `other`, has no limit.
+async fn limited_gateway(upstream: &MockServer) -> TestGateway {
+    start_gateway_full(
+        upstream,
+        &format!("rate_limit = {{ requests_per_minute = 1, burst = {BURST} }}"),
+        "[[clients]]\nid = \"other\"\napi_key_env = \"GW_TEST_KEY_OTHER\"\n",
+        vec![],
+    )
+    .await
+}
+
+async fn exhaust_burst(gw: &TestGateway) {
+    for i in 0..BURST {
+        let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+        assert_eq!(resp.status(), 200, "request {i} is within the burst");
+    }
+}
+
+#[tokio::test]
+async fn burst_plus_one_requests_gets_429_with_retry_after() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = limited_gateway(&upstream).await;
+
+    exhaust_burst(&gw).await;
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+
+    assert_eq!(resp.status(), 429);
+    let retry_after: u64 = resp.headers()["retry-after"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .expect("Retry-After is whole seconds");
+    assert!(
+        (1..=60).contains(&retry_after),
+        "Retry-After was {retry_after}"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "rate_limit_error");
+    // The rejected request never reached the provider.
+    assert_eq!(upstream_calls(&upstream).await, BURST);
+}
+
+#[tokio::test]
+async fn streaming_requests_count_against_the_limit_too() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, sse_response(STREAM)).await;
+    let gw = limited_gateway(&upstream).await;
+
+    for _ in 0..BURST {
+        let resp = gw.chat(Some(GATEWAY_KEY), chat_body(true)).await;
+        assert_eq!(resp.status(), 200);
+        resp.text().await.unwrap();
+    }
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(true)).await;
+    assert_eq!(resp.status(), 429);
+}
+
+#[tokio::test]
+async fn limits_are_per_client_and_do_not_affect_health() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = limited_gateway(&upstream).await;
+
+    exhaust_burst(&gw).await;
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        429
+    );
+
+    // Another client is unaffected (and has no limit of its own).
+    for _ in 0..BURST + 2 {
+        let resp = gw.chat(Some(OTHER_KEY), chat_body(false)).await;
+        assert_eq!(resp.status(), 200);
+    }
+    let health = gw
+        .http
+        .get(format!("{}/health", gw.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), 200);
+}
+
+#[tokio::test]
+async fn unauthenticated_requests_do_not_consume_a_clients_allowance() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = limited_gateway(&upstream).await;
+
+    for _ in 0..BURST + 2 {
+        let resp = gw.chat(Some("wrong-key"), chat_body(false)).await;
+        assert_eq!(resp.status(), 401);
+    }
+    exhaust_burst(&gw).await;
+}
+
+#[tokio::test]
+async fn clients_without_a_rate_limit_are_never_throttled() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_gateway(&upstream).await;
+
+    for _ in 0..20 {
+        let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+        assert_eq!(resp.status(), 200);
+    }
 }
