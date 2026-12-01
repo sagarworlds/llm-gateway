@@ -1,0 +1,374 @@
+//! TOML configuration: parsing, validation and secret resolution.
+//!
+//! Secrets are never read from the file; it only names the environment
+//! variables that hold them (`api_key_env`).
+
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::Duration;
+
+use serde::Deserialize;
+use thiserror::Error;
+
+/// Default upstream timeout when `timeout_secs` is omitted.
+const DEFAULT_TIMEOUT_SECS: u64 = 60;
+
+/// Reasons configuration loading can fail. Every variant is shown to the
+/// operator at startup, so messages name the offending setting.
+#[derive(Debug, Error)]
+pub enum ConfigError {
+    #[error("cannot read config file `{path}`: {source}")]
+    Read {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("invalid config file `{path}`: {source}")]
+    Parse {
+        path: String,
+        source: toml::de::Error,
+    },
+    #[error("invalid config: {0}")]
+    Invalid(String),
+    #[error("environment variable `{var}` (used by {used_by}) is not set or empty")]
+    MissingEnv { var: String, used_by: String },
+}
+
+/// Raw, as-written configuration file.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub server: ServerConfig,
+    pub clients: Vec<ClientConfig>,
+    pub providers: Vec<ProviderConfig>,
+}
+
+/// `[server]` section.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServerConfig {
+    pub listen: String,
+}
+
+/// A `[[clients]]` entry: an application allowed to call the gateway.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClientConfig {
+    pub id: String,
+    pub api_key_env: String,
+}
+
+/// Supported upstream provider kinds. Anthropic and Ollama arrive in Phase 6.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProviderKind {
+    Openai,
+}
+
+/// A `[[providers]]` entry.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProviderConfig {
+    pub name: String,
+    pub kind: ProviderKind,
+    pub base_url: String,
+    pub api_key_env: String,
+    pub models: Vec<String>,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+}
+
+fn default_timeout_secs() -> u64 {
+    DEFAULT_TIMEOUT_SECS
+}
+
+/// A client with its API key resolved from the environment.
+#[derive(Debug)]
+pub struct ResolvedClient {
+    pub id: String,
+    pub api_key: String,
+}
+
+/// A provider with its API key resolved from the environment.
+#[derive(Debug)]
+pub struct ResolvedProvider {
+    pub name: String,
+    pub kind: ProviderKind,
+    pub base_url: String,
+    pub api_key: String,
+    pub models: Vec<String>,
+    pub timeout: Duration,
+}
+
+/// Fully validated configuration, ready to build the gateway from.
+#[derive(Debug)]
+pub struct ResolvedConfig {
+    pub listen: String,
+    pub clients: Vec<ResolvedClient>,
+    pub providers: Vec<ResolvedProvider>,
+}
+
+/// Reads, parses, validates and resolves the config file at `path`.
+///
+/// `env` looks up an environment variable (injected so tests need not touch
+/// the process environment).
+///
+/// # Errors
+/// Returns a [`ConfigError`] describing the first problem found.
+pub fn load(
+    path: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<ResolvedConfig, ConfigError> {
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Read {
+        path: path.display().to_string(),
+        source,
+    })?;
+    parse(&text, &path.display().to_string(), env)
+}
+
+/// Parses config text; `origin` names the source in error messages.
+///
+/// # Errors
+/// Returns a [`ConfigError`] describing the first problem found.
+pub fn parse(
+    text: &str,
+    origin: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<ResolvedConfig, ConfigError> {
+    let config: Config = toml::from_str(text).map_err(|source| ConfigError::Parse {
+        path: origin.to_owned(),
+        source,
+    })?;
+    config.resolve(env)
+}
+
+impl Config {
+    /// Validates structure, then resolves API keys from the environment.
+    ///
+    /// # Errors
+    /// Returns a [`ConfigError`] describing the first problem found.
+    pub fn resolve(
+        self,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<ResolvedConfig, ConfigError> {
+        self.validate()?;
+
+        let clients = self
+            .clients
+            .into_iter()
+            .map(|c| {
+                let api_key = require_env(env, &c.api_key_env, &format!("client `{}`", c.id))?;
+                Ok(ResolvedClient { id: c.id, api_key })
+            })
+            .collect::<Result<Vec<_>, ConfigError>>()?;
+        reject_duplicate_keys(&clients)?;
+
+        let providers = self
+            .providers
+            .into_iter()
+            .map(|p| {
+                let api_key = require_env(env, &p.api_key_env, &format!("provider `{}`", p.name))?;
+                Ok(ResolvedProvider {
+                    name: p.name,
+                    kind: p.kind,
+                    base_url: p.base_url,
+                    api_key,
+                    models: p.models,
+                    timeout: Duration::from_secs(p.timeout_secs),
+                })
+            })
+            .collect::<Result<Vec<_>, ConfigError>>()?;
+
+        Ok(ResolvedConfig {
+            listen: self.server.listen,
+            clients,
+            providers,
+        })
+    }
+
+    fn validate(&self) -> Result<(), ConfigError> {
+        let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+
+        if self.server.listen.parse::<std::net::SocketAddr>().is_err() {
+            return invalid(format!(
+                "server.listen `{}` is not a valid host:port address",
+                self.server.listen
+            ));
+        }
+        if self.clients.is_empty() {
+            return invalid("at least one [[clients]] entry is required".into());
+        }
+        if self.providers.is_empty() {
+            return invalid("at least one [[providers]] entry is required".into());
+        }
+
+        let mut seen = HashSet::new();
+        for c in &self.clients {
+            if c.id.trim().is_empty() {
+                return invalid("a client has an empty `id`".into());
+            }
+            if !seen.insert(c.id.as_str()) {
+                return invalid(format!("duplicate client id `{}`", c.id));
+            }
+        }
+
+        let mut seen = HashSet::new();
+        for p in &self.providers {
+            if p.name.trim().is_empty() {
+                return invalid("a provider has an empty `name`".into());
+            }
+            if !seen.insert(p.name.as_str()) {
+                return invalid(format!("duplicate provider name `{}`", p.name));
+            }
+            if reqwest::Url::parse(&p.base_url).is_err() {
+                return invalid(format!(
+                    "provider `{}`: base_url `{}` is not a valid URL",
+                    p.name, p.base_url
+                ));
+            }
+            if p.models.is_empty() {
+                return invalid(format!("provider `{}`: `models` must not be empty", p.name));
+            }
+            if p.timeout_secs == 0 {
+                return invalid(format!("provider `{}`: timeout_secs must be > 0", p.name));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn require_env(
+    env: &dyn Fn(&str) -> Option<String>,
+    var: &str,
+    used_by: &str,
+) -> Result<String, ConfigError> {
+    match env(var) {
+        Some(value) if !value.trim().is_empty() => Ok(value),
+        _ => Err(ConfigError::MissingEnv {
+            var: var.to_owned(),
+            used_by: used_by.to_owned(),
+        }),
+    }
+}
+
+/// Two clients sharing a key would make authentication ambiguous.
+fn reject_duplicate_keys(clients: &[ResolvedClient]) -> Result<(), ConfigError> {
+    let mut seen = HashSet::new();
+    for c in clients {
+        if !seen.insert(c.api_key.as_str()) {
+            return Err(ConfigError::Invalid(format!(
+                "client `{}` has the same API key as another client",
+                c.id
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VALID: &str = r#"
+        [server]
+        listen = "127.0.0.1:8080"
+
+        [[clients]]
+        id = "app"
+        api_key_env = "GW_KEY_APP"
+
+        [[providers]]
+        name = "openai"
+        kind = "openai"
+        base_url = "https://api.openai.com/v1"
+        api_key_env = "OPENAI_API_KEY"
+        models = ["gpt-*"]
+    "#;
+
+    fn env(var: &str) -> Option<String> {
+        match var {
+            "GW_KEY_APP" => Some("gw-secret".into()),
+            "OPENAI_API_KEY" => Some("sk-upstream".into()),
+            _ => None,
+        }
+    }
+
+    fn parse_str(text: &str) -> Result<ResolvedConfig, ConfigError> {
+        parse(text, "test.toml", &env)
+    }
+
+    fn invalid_message(text: &str) -> String {
+        match parse_str(text) {
+            Err(ConfigError::Invalid(msg)) => msg,
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parses_valid_config_and_resolves_keys() {
+        let cfg = parse_str(VALID).unwrap();
+        assert_eq!(cfg.listen, "127.0.0.1:8080");
+        assert_eq!(cfg.clients[0].api_key, "gw-secret");
+        assert_eq!(cfg.providers[0].api_key, "sk-upstream");
+        assert_eq!(cfg.providers[0].timeout, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn missing_env_var_is_reported_by_name() {
+        let text = VALID.replace("GW_KEY_APP", "GW_KEY_NOPE");
+        match parse_str(&text) {
+            Err(ConfigError::MissingEnv { var, used_by }) => {
+                assert_eq!(var, "GW_KEY_NOPE");
+                assert!(used_by.contains("app"));
+            }
+            other => panic!("expected MissingEnv, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_fields_and_sections() {
+        let with_cache = format!("{VALID}\n[cache]\nenabled = true\n");
+        assert!(matches!(
+            parse_str(&with_cache),
+            Err(ConfigError::Parse { .. })
+        ));
+    }
+
+    #[test]
+    fn rejects_unsupported_provider_kind() {
+        let text = VALID.replace("kind = \"openai\"", "kind = \"anthropic\"");
+        assert!(matches!(parse_str(&text), Err(ConfigError::Parse { .. })));
+    }
+
+    #[test]
+    fn rejects_bad_listen_address() {
+        let msg = invalid_message(&VALID.replace("127.0.0.1:8080", "nonsense"));
+        assert!(msg.contains("server.listen"));
+    }
+
+    #[test]
+    fn rejects_bad_base_url_and_empty_models() {
+        let msg = invalid_message(&VALID.replace("https://api.openai.com/v1", "not a url"));
+        assert!(msg.contains("base_url"));
+        let msg = invalid_message(&VALID.replace("[\"gpt-*\"]", "[]"));
+        assert!(msg.contains("models"));
+    }
+
+    #[test]
+    fn rejects_duplicate_client_ids() {
+        let text =
+            format!("{VALID}\n[[clients]]\nid = \"app\"\napi_key_env = \"OPENAI_API_KEY\"\n");
+        assert!(invalid_message(&text).contains("duplicate client id"));
+    }
+
+    #[test]
+    fn rejects_clients_sharing_a_key() {
+        let text = format!("{VALID}\n[[clients]]\nid = \"other\"\napi_key_env = \"GW_KEY_APP\"\n");
+        assert!(invalid_message(&text).contains("same API key"));
+    }
+
+    #[test]
+    fn load_reports_unreadable_file() {
+        let err = load(Path::new("/nonexistent/gateway.toml"), &env).unwrap_err();
+        assert!(matches!(err, ConfigError::Read { .. }));
+    }
+}

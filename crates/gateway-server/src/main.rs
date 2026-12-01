@@ -1,0 +1,93 @@
+//! Composition root: the only place concrete pipeline stages are constructed.
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use gateway_core::{ClientId, Gateway, LlmProvider};
+use gateway_policies::{FirstMatchRouting, StaticKeyAuthenticator};
+use gateway_providers::{OpenAiProvider, OpenAiSettings};
+use gateway_server::config::{self, ProviderKind, ResolvedConfig};
+use tracing_subscriber::EnvFilter;
+
+/// Connect timeout for upstream connections; per-call timeouts are per provider.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
+        .init();
+
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(message) => {
+            // Startup failures go to stderr as a single readable line.
+            eprintln!("error: {message}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), String> {
+    let path = config_path();
+    let config = config::load(&path, &|var| std::env::var(var).ok()).map_err(|e| e.to_string())?;
+
+    let gateway = build_gateway(&config)?;
+    let app = gateway_server::router(Arc::new(gateway));
+
+    let listener = tokio::net::TcpListener::bind(&config.listen)
+        .await
+        .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
+    tracing::info!(listen = %config.listen, config = %path.display(), "gateway started");
+
+    axum::serve(listener, app)
+        .await
+        .map_err(|e| format!("server error: {e}"))
+}
+
+/// Config path: first CLI argument, else `GATEWAY_CONFIG`, else `config.toml`.
+fn config_path() -> PathBuf {
+    std::env::args_os()
+        .nth(1)
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("GATEWAY_CONFIG").map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("config.toml"))
+}
+
+/// Wires config into concrete stages.
+fn build_gateway(config: &ResolvedConfig) -> Result<Gateway, String> {
+    let http = reqwest::Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT)
+        .build()
+        .map_err(|e| format!("cannot build HTTP client: {e}"))?;
+
+    let providers: Vec<Arc<dyn LlmProvider>> = config
+        .providers
+        .iter()
+        .map(|p| match p.kind {
+            ProviderKind::Openai => Arc::new(OpenAiProvider::new(
+                OpenAiSettings {
+                    name: p.name.clone(),
+                    base_url: p.base_url.clone(),
+                    api_key: p.api_key.clone(),
+                    models: p.models.clone(),
+                    timeout: p.timeout,
+                },
+                http.clone(),
+            )) as Arc<dyn LlmProvider>,
+        })
+        .collect();
+
+    let keys = config
+        .clients
+        .iter()
+        .map(|c| (c.api_key.clone(), ClientId(c.id.clone())))
+        .collect();
+
+    Ok(Gateway::new(
+        Arc::new(StaticKeyAuthenticator::new(keys)),
+        Arc::new(FirstMatchRouting::new(providers)),
+    ))
+}

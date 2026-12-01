@@ -1,0 +1,47 @@
+//! Narrow, object-safe traits for every pipeline stage. All are used as
+//! `Arc<dyn Trait>`; add behaviour by adding an implementation.
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+
+use crate::error::{AuthError, ProviderError};
+use crate::types::{ChatRequest, ChatResponse, ChatStream, ClientId};
+
+/// An upstream LLM backend.
+#[async_trait]
+pub trait LlmProvider: Send + Sync {
+    /// Stable provider name, as used in config and logs.
+    fn name(&self) -> &str;
+
+    /// Whether this provider can serve `model`.
+    fn supports_model(&self, model: &str) -> bool;
+
+    /// Performs a non-streaming completion.
+    ///
+    /// # Errors
+    /// Returns a [`ProviderError`] on transport or upstream failure.
+    async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError>;
+
+    /// Starts a streaming completion. Dropping the returned stream cancels the
+    /// upstream request.
+    ///
+    /// # Errors
+    /// Returns a [`ProviderError`] if the stream could not be started.
+    async fn stream(&self, req: &ChatRequest) -> Result<ChatStream, ProviderError>;
+}
+
+/// Chooses which providers may serve a request.
+pub trait RoutingPolicy: Send + Sync {
+    /// Ordered list: first is preferred, the rest are fallbacks.
+    fn candidates(&self, req: &ChatRequest) -> Vec<Arc<dyn LlmProvider>>;
+}
+
+/// Maps a presented gateway API key to a client identity.
+pub trait Authenticator: Send + Sync {
+    /// Authenticates the bearer token taken from the `Authorization` header.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::InvalidKey`] if the token is absent or unknown.
+    fn authenticate(&self, bearer_token: Option<&str>) -> Result<ClientId, AuthError>;
+}
