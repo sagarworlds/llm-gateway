@@ -10,7 +10,7 @@ listen = "0.0.0.0:8080"
 id = "resume-tailor"
 api_key_env = "GW_KEY_RESUME_TAILOR"
 
-# Upstream providers. Phase 1 supports kind = "openai" only.
+# Upstream providers. Only kind = "openai" is supported for now.
 [[providers]]
 name = "openai"
 kind = "openai"
@@ -19,7 +19,7 @@ api_key_env = "OPENAI_API_KEY"
 models = ["gpt-*"]          # glob patterns of model names this provider serves
 timeout_secs = 60           # optional, default 60
 
-# --- Usage metering (Phase 2) ------------------------------------------------
+# --- Usage metering ------------------------------------------------------------
 # Omit [usage] to disable metering and the /admin endpoints entirely.
 [usage]
 sqlite_path = "gateway.db"
@@ -34,3 +34,12 @@ api_key_env = "GW_ADMIN_KEY"
 # are recorded at cost 0 and a warning is logged.
 [pricing]
 "openai/gpt-4o-mini" = { input = 0.0, output = 0.0 }
+
+# --- Response cache -----------------------------------------------------------
+# Omit [cache] (or set enabled = false) to disable. Streaming requests are
+# never cached.
+[cache]
+enabled = true
+max_entries = 10_000
+ttl_secs = 3600
+only_deterministic = true   # cache only when temperature == 0 or header X-Gateway-Cache: on

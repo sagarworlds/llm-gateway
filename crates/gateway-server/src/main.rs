@@ -5,9 +5,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gateway_core::{ClientId, Gateway, LlmProvider, UsageMeter, UsageReader};
+use gateway_core::{ClientId, Gateway, LlmProvider, ResponseCaching, UsageMeter, UsageReader};
 use gateway_policies::{
-    ConfigPricingTable, FirstMatchRouting, PriceEntry, SqliteUsageStore, StaticKeyAuthenticator,
+    ConfigPricingTable, FirstMatchRouting, MokaResponseCache, PriceEntry, Sha256KeyStrategy,
+    SqliteUsageStore, StaticKeyAuthenticator,
 };
 use gateway_providers::{OpenAiProvider, OpenAiSettings};
 use gateway_server::config::{self, ProviderKind, ResolvedConfig};
@@ -94,6 +95,13 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
         Arc::new(StaticKeyAuthenticator::new(keys)),
         Arc::new(FirstMatchRouting::new(providers)),
     );
+
+    if let Some(cache) = &config.cache {
+        gateway = gateway.with_caching(ResponseCaching::new(
+            Arc::new(MokaResponseCache::new(cache.max_entries, cache.ttl)),
+            Arc::new(Sha256KeyStrategy::new(cache.only_deterministic)),
+        ));
+    }
 
     let mut admin = None;
     if let Some(db_path) = &config.usage_sqlite_path {

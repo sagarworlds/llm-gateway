@@ -1,23 +1,27 @@
 //! The request flow. Contains no HTTP code.
 //!
-//! Phase 1 stages: authenticate → route → provider. Later phases add stages
-//! as new optional trait objects on [`Gateway`].
+//! Stages: authenticate → cache lookup → route → provider → cache store →
+//! usage metering. Optional stages are `Option`al trait objects on [`Gateway`]
+//! added with `with_*` methods, so new stages never change existing callers.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use futures::StreamExt;
 
+use crate::caching::{CacheLookup, ResponseCaching};
 use crate::error::{GatewayError, ProviderError};
 use crate::metering::{request_stream_usage, StreamCall, UsageMeter};
 use crate::traits::{Authenticator, LlmProvider, RoutingPolicy};
-use crate::types::{ChatRequest, ChatResponse, ChatStream, ClientId};
+use crate::types::{CachePreference, CacheStatus, ChatRequest, ChatResponse, ChatStream, ClientId};
 
 /// Per-request identity used for log context.
 #[derive(Debug, Clone)]
 pub struct RequestContext {
     pub request_id: String,
     pub client: ClientId,
+    /// Per-request cache override; set by the HTTP layer from a header.
+    pub cache_preference: CachePreference,
 }
 
 /// Result of running a request through the pipeline.
@@ -26,12 +30,21 @@ pub enum GatewayOutput {
     Stream(ChatStream),
 }
 
+/// A pipeline result plus what the HTTP layer needs to describe it.
+pub struct GatewayReply {
+    pub output: GatewayOutput,
+    /// `None` when the cache stage is disabled.
+    pub cache: Option<CacheStatus>,
+}
+
 /// Orchestrates the pipeline stages, each held behind a trait.
 pub struct Gateway {
     auth: Arc<dyn Authenticator>,
     router: Arc<dyn RoutingPolicy>,
     /// `None` disables usage metering.
     meter: Option<Arc<UsageMeter>>,
+    /// `None` disables response caching.
+    caching: Option<ResponseCaching>,
 }
 
 impl Gateway {
@@ -41,7 +54,14 @@ impl Gateway {
             auth,
             router,
             meter: None,
+            caching: None,
         }
+    }
+
+    /// Enables response caching (non-streaming requests only).
+    pub fn with_caching(mut self, caching: ResponseCaching) -> Self {
+        self.caching = Some(caching);
+        self
     }
 
     /// Enables usage metering (Phase 2). Stages are added this way, rather
@@ -64,6 +84,7 @@ impl Gateway {
             Ok(client) => Ok(RequestContext {
                 request_id: request_id.to_owned(),
                 client,
+                cache_preference: CachePreference::Default,
             }),
             Err(err) => {
                 // Logged here, where it is converted; no client identity exists yet.
@@ -74,7 +95,7 @@ impl Gateway {
     }
 
     /// Runs an authenticated request: streaming if `req.stream`, otherwise a
-    /// full completion.
+    /// full completion (served from cache when possible).
     ///
     /// # Errors
     /// * [`GatewayError::BadRequest`] for an empty model or message list.
@@ -84,42 +105,79 @@ impl Gateway {
         &self,
         ctx: &RequestContext,
         req: &ChatRequest,
-    ) -> Result<GatewayOutput, GatewayError> {
+    ) -> Result<GatewayReply, GatewayError> {
         validate(req).inspect_err(|err| log_gateway_error(ctx, &req.model, err))?;
+        let started = Instant::now();
 
-        // Phase 1 has no fallback: only the preferred candidate is tried.
+        // Streams are never cached in this version (spec §9).
+        let mut store_key = None;
+        if let (Some(caching), false) = (&self.caching, req.stream) {
+            match caching.lookup(ctx, req).await {
+                CacheLookup::Hit(resp) => {
+                    if let (Some(meter), Some(usage)) = (&self.meter, resp.usage) {
+                        meter
+                            .record_cache_hit(ctx, &resp.provider, &req.model, usage, started)
+                            .await;
+                    }
+                    return Ok(GatewayReply {
+                        output: GatewayOutput::Complete(resp),
+                        cache: Some(CacheStatus::Hit),
+                    });
+                }
+                CacheLookup::Miss(key) => store_key = key,
+            }
+        }
+
+        // No fallback yet: only the preferred candidate is tried.
         let Some(provider) = self.router.candidates(req).into_iter().next() else {
             let err = GatewayError::NoProviderForModel(req.model.clone());
             log_gateway_error(ctx, &req.model, &err);
             return Err(err);
         };
 
-        let started = Instant::now();
-        if req.stream {
-            self.handle_stream(ctx, req, provider, started).await
+        let output = if req.stream {
+            self.handle_stream(ctx, req, provider, started).await?
         } else {
-            let resp = provider
-                .complete(req)
-                .await
-                .map_err(|err| convert_provider_error(ctx, &req.model, err))?;
-            if let Some(meter) = &self.meter {
-                match resp.usage {
-                    Some(usage) => {
-                        meter
-                            .record(ctx, provider.name(), &req.model, usage, started)
-                            .await;
-                    }
-                    None => tracing::warn!(
-                        request_id = %ctx.request_id,
-                        client = %ctx.client.0,
-                        provider = provider.name(),
-                        model = %req.model,
-                        "provider response has no usage; nothing recorded"
-                    ),
-                }
+            let resp = self.handle_complete(ctx, req, provider, started).await?;
+            if let (Some(caching), Some(key)) = (&self.caching, store_key) {
+                caching.store(key, &resp).await;
             }
-            Ok(GatewayOutput::Complete(resp))
+            GatewayOutput::Complete(resp)
+        };
+        Ok(GatewayReply {
+            output,
+            cache: self.caching.as_ref().map(|_| CacheStatus::Miss),
+        })
+    }
+
+    async fn handle_complete(
+        &self,
+        ctx: &RequestContext,
+        req: &ChatRequest,
+        provider: Arc<dyn LlmProvider>,
+        started: Instant,
+    ) -> Result<ChatResponse, GatewayError> {
+        let resp = provider
+            .complete(req)
+            .await
+            .map_err(|err| convert_provider_error(ctx, &req.model, err))?;
+        if let Some(meter) = &self.meter {
+            match resp.usage {
+                Some(usage) => {
+                    meter
+                        .record(ctx, provider.name(), &req.model, usage, started)
+                        .await;
+                }
+                None => tracing::warn!(
+                    request_id = %ctx.request_id,
+                    client = %ctx.client.0,
+                    provider = provider.name(),
+                    model = %req.model,
+                    "provider response has no usage; nothing recorded"
+                ),
+            }
         }
+        Ok(resp)
     }
 
     async fn handle_stream(
@@ -292,12 +350,14 @@ mod tests {
     async fn handle_routes_to_first_candidate() {
         let gw = gateway(vec![Arc::new(EchoProvider)]);
         let ctx = gw.authenticate("r", Some("good")).unwrap();
-        match gw.handle(&ctx, &request(false)).await.unwrap() {
+        let reply = gw.handle(&ctx, &request(false)).await.unwrap();
+        assert!(reply.cache.is_none());
+        match reply.output {
             GatewayOutput::Complete(resp) => assert_eq!(resp.content, "hello"),
             GatewayOutput::Stream(_) => panic!("expected a complete response"),
         }
         assert!(matches!(
-            gw.handle(&ctx, &request(true)).await.unwrap(),
+            gw.handle(&ctx, &request(true)).await.unwrap().output,
             GatewayOutput::Stream(_)
         ));
     }
@@ -322,5 +382,116 @@ mod tests {
             gw.handle(&ctx, &req).await,
             Err(GatewayError::BadRequest(_))
         ));
+    }
+
+    // ---- caching ----
+
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use crate::traits::{CacheKeyStrategy, ResponseCache};
+    use crate::types::{CacheKey, CachePreference, CacheStatus};
+
+    #[derive(Default)]
+    struct CountingProvider {
+        calls: AtomicUsize,
+    }
+    #[async_trait]
+    impl LlmProvider for CountingProvider {
+        fn name(&self) -> &str {
+            "counting"
+        }
+        fn supports_model(&self, _: &str) -> bool {
+            true
+        }
+        async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ChatResponse {
+                id: "1".into(),
+                model: req.model.clone(),
+                provider: "counting".into(),
+                content: "answer".into(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+            })
+        }
+        async fn stream(&self, _: &ChatRequest) -> Result<ChatStream, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Box::pin(futures::stream::empty()))
+        }
+    }
+
+    #[derive(Default)]
+    struct MapCache(Mutex<HashMap<CacheKey, ChatResponse>>);
+    #[async_trait]
+    impl ResponseCache for MapCache {
+        async fn get(&self, key: &CacheKey) -> Option<ChatResponse> {
+            self.0.lock().unwrap().get(key).cloned()
+        }
+        async fn put(&self, key: CacheKey, resp: ChatResponse) {
+            self.0.lock().unwrap().insert(key, resp);
+        }
+    }
+
+    /// Everything shares one key, unless the client opted out.
+    struct OneKey;
+    impl CacheKeyStrategy for OneKey {
+        fn key_for(
+            &self,
+            req: &ChatRequest,
+            _: &ClientId,
+            pref: CachePreference,
+        ) -> Option<CacheKey> {
+            (!req.stream && pref != CachePreference::Off).then_some(CacheKey([1; 32]))
+        }
+    }
+
+    fn cached_gateway(provider: Arc<CountingProvider>) -> Gateway {
+        gateway(vec![provider]).with_caching(ResponseCaching::new(
+            Arc::new(MapCache::default()),
+            Arc::new(OneKey),
+        ))
+    }
+
+    #[tokio::test]
+    async fn second_identical_request_is_a_hit_without_a_provider_call() {
+        let provider = Arc::new(CountingProvider::default());
+        let gw = cached_gateway(provider.clone());
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+
+        let first = gw.handle(&ctx, &request(false)).await.unwrap();
+        assert_eq!(first.cache, Some(CacheStatus::Miss));
+        let second = gw.handle(&ctx, &request(false)).await.unwrap();
+        assert_eq!(second.cache, Some(CacheStatus::Hit));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn opted_out_requests_always_reach_the_provider() {
+        let provider = Arc::new(CountingProvider::default());
+        let gw = cached_gateway(provider.clone());
+        let mut ctx = gw.authenticate("r", Some("good")).unwrap();
+        ctx.cache_preference = CachePreference::Off;
+
+        for _ in 0..2 {
+            let reply = gw.handle(&ctx, &request(false)).await.unwrap();
+            assert_eq!(reply.cache, Some(CacheStatus::Miss));
+        }
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn streams_bypass_the_cache() {
+        let provider = Arc::new(CountingProvider::default());
+        let gw = cached_gateway(provider.clone());
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+
+        // Warm the cache with a non-streaming call, then stream the same request.
+        gw.handle(&ctx, &request(false)).await.unwrap();
+        let reply = gw.handle(&ctx, &request(true)).await.unwrap();
+        assert!(matches!(reply.output, GatewayOutput::Stream(_)));
+        assert_eq!(reply.cache, Some(CacheStatus::Miss));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
     }
 }

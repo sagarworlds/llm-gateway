@@ -7,7 +7,8 @@ use async_trait::async_trait;
 
 use crate::error::{AuthError, ProviderError, UsageError};
 use crate::types::{
-    ChatRequest, ChatResponse, ChatStream, ClientId, Usage, UsageQuery, UsageRecord, UsageTotals,
+    CacheKey, CachePreference, ChatRequest, ChatResponse, ChatStream, ClientId, Usage, UsageQuery,
+    UsageRecord, UsageTotals,
 };
 
 /// An upstream LLM backend.
@@ -73,4 +74,28 @@ pub trait UsageReader: Send + Sync {
     /// # Errors
     /// Returns [`UsageError`] if the store cannot be queried.
     async fn totals(&self, query: &UsageQuery) -> Result<Vec<UsageTotals>, UsageError>;
+}
+
+/// Stores complete responses by [`CacheKey`].
+#[async_trait]
+pub trait ResponseCache: Send + Sync {
+    /// Returns the cached response, if present and not expired.
+    async fn get(&self, key: &CacheKey) -> Option<ChatResponse>;
+
+    /// Stores a response. Implementations may evict at any time.
+    async fn put(&self, key: CacheKey, resp: ChatResponse);
+}
+
+/// Decides whether a request is cacheable and derives its key.
+pub trait CacheKeyStrategy: Send + Sync {
+    /// `None` means the request must not be cached or served from cache.
+    ///
+    /// `preference` carries the per-request `X-Gateway-Cache` override, which
+    /// is why this takes one more argument than a bare `(req, client)` pair.
+    fn key_for(
+        &self,
+        req: &ChatRequest,
+        client: &ClientId,
+        preference: CachePreference,
+    ) -> Option<CacheKey>;
 }

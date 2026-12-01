@@ -4,6 +4,7 @@
 //! `sqlx` or similar. Concrete implementations live in sibling crates and are
 //! wired together in `gateway-server`'s `main.rs`.
 
+pub mod caching;
 pub mod error;
 pub mod glob;
 pub mod metering;
@@ -11,11 +12,15 @@ pub mod pipeline;
 pub mod traits;
 pub mod types;
 
+pub use caching::{CacheLookup, ResponseCaching};
 pub use error::{AuthError, GatewayError, ProviderError, UsageError};
 pub use metering::{StreamCall, UsageMeter};
-pub use pipeline::{Gateway, GatewayOutput, RequestContext};
-pub use traits::{Authenticator, LlmProvider, PricingTable, RoutingPolicy, UsageReader, UsageSink};
+pub use pipeline::{Gateway, GatewayOutput, GatewayReply, RequestContext};
+pub use traits::{
+    Authenticator, CacheKeyStrategy, LlmProvider, PricingTable, ResponseCache, RoutingPolicy,
+    UsageReader, UsageSink,
+};
 pub use types::{
-    ChatChunk, ChatRequest, ChatResponse, ChatStream, ClientId, Message, Role, Usage, UsageQuery,
-    UsageRecord, UsageTotals,
+    CacheKey, CachePreference, CacheStatus, ChatChunk, ChatRequest, ChatResponse, ChatStream,
+    ClientId, Message, Role, Usage, UsageQuery, UsageRecord, UsageTotals,
 };
