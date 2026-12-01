@@ -2,12 +2,31 @@
 
 A small, self-hosted, OpenAI-compatible proxy for LLM providers. Point an
 OpenAI SDK's `base_url` at the gateway and keep your code unchanged. See
-[`docs/SPEC.md`](docs/SPEC.md) for the design and the phased build plan.
+[`docs/SPEC.md`](docs/SPEC.md) for the full design.
 
-**Status: Phase 2 (usage meter).** OpenAI upstream only; streaming and
-non-streaming; gateway API-key auth; per-request token and cost metering in
-SQLite with a usage report. Rate limiting, caching, PII redaction and other
-providers arrive in later phases.
+## Implemented
+
+- OpenAI-compatible `POST /v1/chat/completions`, streaming (SSE) and
+  non-streaming, proxied to an OpenAI upstream.
+- Per-client gateway API keys; upstream keys stay on the server.
+- OpenAI-shaped error responses.
+- `GET /health`.
+- Usage metering: tokens, cost and latency per request in SQLite, priced from
+  config, with a `GET /admin/usage` report.
+- Response cache for non-streaming requests (in-process, TTL-bounded), with
+  per-request opt-in/opt-out and an `X-Gateway-Cache: hit|miss` header.
+
+## Proposed
+
+- Per-client rate limiting (token bucket, `429` with `Retry-After`).
+- PII redaction before the upstream call and restore in the response,
+  including across streamed chunks.
+- Anthropic and Ollama providers, glob-based routing with ordered fallback
+  when a provider fails, and an `X-Gateway-Provider` response header.
+- Hardening: graceful shutdown, request timeouts, body size limit, JSON logs
+  with request ids, Dockerfile.
+- Later ideas: caching streamed responses, Redis-backed cache and rate
+  limiter, per-client budgets.
 
 ## Quick start
 
@@ -59,6 +78,21 @@ curl -H "Authorization: Bearer $GW_ADMIN_KEY" \
 `client`, `from` (inclusive) and `to` (exclusive) are optional; times are
 RFC 3339 or `YYYY-MM-DD` (UTC). The response lists totals per
 client/provider/model.
+
+## Response cache
+
+With a `[cache]` section, identical non-streaming requests are answered from
+memory instead of calling the provider. The key is a SHA-256 over the client,
+model, messages (whitespace and line endings normalized) and all parameters,
+so clients never see each other's cached answers.
+
+By default (`only_deterministic = true`) only requests with
+`"temperature": 0` are cached. Per request, send `X-Gateway-Cache: on` to
+cache anyway, or `X-Gateway-Cache: off` to bypass the cache. Every response
+carries `X-Gateway-Cache: hit` or `miss` when the cache is enabled; streamed
+and non-cacheable requests are reported as `miss`. Failed upstream calls are
+never cached. Cache hits are recorded in usage with `cache_hit = true` and
+cost 0 (token counts are those of the cached response).
 
 ## Endpoints
 

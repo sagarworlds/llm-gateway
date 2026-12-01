@@ -56,6 +56,30 @@ pub struct Usage {
     pub completion_tokens: u32,
 }
 
+/// SHA-256 digest identifying a cacheable request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CacheKey(pub [u8; 32]);
+
+/// Per-request override of the cache policy (`X-Gateway-Cache: on|off`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CachePreference {
+    /// Follow the configured policy.
+    #[default]
+    Default,
+    /// Cache this request even if the policy would not (e.g. temperature > 0).
+    On,
+    /// Neither read from nor write to the cache.
+    Off,
+}
+
+/// Whether a response came from the cache; reported as `X-Gateway-Cache`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheStatus {
+    Hit,
+    /// Served by a provider (including requests that are not cacheable).
+    Miss,
+}
+
 /// One metered request, as written to the usage store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageRecord {

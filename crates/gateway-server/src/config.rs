@@ -44,9 +44,39 @@ pub struct Config {
     pub usage: Option<UsageConfig>,
     /// Credentials for `/admin/*`; requires `[usage]`.
     pub admin: Option<AdminConfig>,
+    /// Absent (or `enabled = false`) = response caching disabled.
+    pub cache: Option<CacheConfig>,
     /// `"provider/model"` (globs allowed) → USD per 1M tokens.
     #[serde(default)]
     pub pricing: BTreeMap<String, PriceConfig>,
+}
+
+/// `[cache]` section.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_max_entries")]
+    pub max_entries: u64,
+    #[serde(default = "default_ttl_secs")]
+    pub ttl_secs: u64,
+    /// Cache only when `temperature == 0` or the client sends
+    /// `X-Gateway-Cache: on`.
+    #[serde(default = "default_true")]
+    pub only_deterministic: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_entries() -> u64 {
+    10_000
+}
+
+fn default_ttl_secs() -> u64 {
+    3600
 }
 
 /// `[usage]` section.
@@ -129,6 +159,14 @@ pub struct ResolvedProvider {
     pub timeout: Duration,
 }
 
+/// Validated cache settings.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedCache {
+    pub max_entries: u64,
+    pub ttl: Duration,
+    pub only_deterministic: bool,
+}
+
 /// A validated price entry.
 #[derive(Debug, PartialEq)]
 pub struct ResolvedPrice {
@@ -148,6 +186,8 @@ pub struct ResolvedConfig {
     /// Admin API key, when the admin endpoint is enabled.
     pub admin_api_key: Option<String>,
     pub pricing: Vec<ResolvedPrice>,
+    /// `None` when caching is absent or disabled.
+    pub cache: Option<ResolvedCache>,
 }
 
 /// Reads, parses, validates and resolves the config file at `path`.
@@ -250,6 +290,11 @@ impl Config {
             usage_sqlite_path: self.usage.map(|u| u.sqlite_path),
             admin_api_key,
             pricing,
+            cache: self.cache.filter(|c| c.enabled).map(|c| ResolvedCache {
+                max_entries: c.max_entries,
+                ttl: Duration::from_secs(c.ttl_secs),
+                only_deterministic: c.only_deterministic,
+            }),
         })
     }
 
@@ -309,6 +354,14 @@ impl Config {
         if let Some(usage) = &self.usage {
             if usage.sqlite_path.trim().is_empty() {
                 return invalid("usage.sqlite_path must not be empty".into());
+            }
+        }
+        if let Some(cache) = &self.cache {
+            if cache.max_entries == 0 {
+                return invalid("cache.max_entries must be > 0".into());
+            }
+            if cache.ttl_secs == 0 {
+                return invalid("cache.ttl_secs must be > 0".into());
             }
         }
         if self.admin.is_some() && self.usage.is_none() {
@@ -422,9 +475,14 @@ mod tests {
 
     #[test]
     fn rejects_unknown_fields_and_sections() {
-        let with_cache = format!("{VALID}\n[cache]\nenabled = true\n");
+        let with_unknown_section = format!("{VALID}\n[redaction]\nenabled = true\n");
         assert!(matches!(
-            parse_str(&with_cache),
+            parse_str(&with_unknown_section),
+            Err(ConfigError::Parse { .. })
+        ));
+        let with_unknown_field = format!("{VALID}\n[cache]\nbogus = 1\n");
+        assert!(matches!(
+            parse_str(&with_unknown_field),
             Err(ConfigError::Parse { .. })
         ));
     }
@@ -525,6 +583,49 @@ mod tests {
             "\"openai/gpt-4o\" = { input = -1.0, output = 1.0 }",
         ] {
             let text = format!("{VALID}\n[pricing]\n{bad}\n");
+            assert!(
+                matches!(parse_str(&text), Err(ConfigError::Invalid(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn cache_defaults_and_overrides() {
+        let defaults = parse_str(&format!("{VALID}\n[cache]\n")).unwrap();
+        assert_eq!(
+            defaults.cache,
+            Some(ResolvedCache {
+                max_entries: 10_000,
+                ttl: Duration::from_secs(3600),
+                only_deterministic: true,
+            })
+        );
+        let custom = parse_str(&format!(
+            "{VALID}\n[cache]\nmax_entries = 5\nttl_secs = 9\nonly_deterministic = false\n"
+        ))
+        .unwrap();
+        assert_eq!(
+            custom.cache,
+            Some(ResolvedCache {
+                max_entries: 5,
+                ttl: Duration::from_secs(9),
+                only_deterministic: false,
+            })
+        );
+    }
+
+    #[test]
+    fn cache_is_off_when_absent_or_disabled() {
+        assert!(parse_str(VALID).unwrap().cache.is_none());
+        let disabled = parse_str(&format!("{VALID}\n[cache]\nenabled = false\n")).unwrap();
+        assert!(disabled.cache.is_none());
+    }
+
+    #[test]
+    fn rejects_zero_cache_limits() {
+        for bad in ["max_entries = 0", "ttl_secs = 0"] {
+            let text = format!("{VALID}\n[cache]\n{bad}\n");
             assert!(
                 matches!(parse_str(&text), Err(ConfigError::Invalid(_))),
                 "{bad}"

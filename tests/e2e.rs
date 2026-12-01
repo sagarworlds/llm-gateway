@@ -1,4 +1,4 @@
-//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter).
+//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter) and Phase 3 (response cache).
 //!
 //! Each test starts the real `gateway-server` binary (so config loading and
 //! the composition root are exercised) against a wiremock "OpenAI" upstream.
@@ -95,6 +95,11 @@ async fn start_gateway(upstream: &MockServer) -> TestGateway {
 /// Starts a gateway with usage metering, an admin key and prices:
 /// 1.0 USD / 1M input tokens, 2.0 USD / 1M output tokens for `gpt-4o-mini`.
 async fn start_metered_gateway(upstream: &MockServer) -> TestGateway {
+    start_metered_gateway_with(upstream, "").await
+}
+
+/// Like [`start_metered_gateway`], plus extra config sections (e.g. `[cache]`).
+async fn start_metered_gateway_with(upstream: &MockServer, more_config: &str) -> TestGateway {
     let db = std::env::temp_dir().join(format!("gw-e2e-{}.db", uuid::Uuid::new_v4()));
     let extra = format!(
         r#"
@@ -106,6 +111,7 @@ api_key_env = "GW_TEST_ADMIN_KEY"
 
 [pricing]
 "openai/gpt-4o-mini" = {{ input = 1.0, output = 2.0 }}
+{more_config}
 "#,
         db.display()
     );
@@ -150,12 +156,24 @@ async fn start_gateway_with(
 
 impl TestGateway {
     async fn chat(&self, key: Option<&str>, body: Value) -> reqwest::Response {
+        self.chat_with_headers(key, &[], body).await
+    }
+
+    async fn chat_with_headers(
+        &self,
+        key: Option<&str>,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) -> reqwest::Response {
         let mut req = self
             .http
             .post(format!("{}/v1/chat/completions", self.base))
             .json(&body);
         if let Some(key) = key {
             req = req.bearer_auth(key);
+        }
+        for (name, value) in headers {
+            req = req.header(*name, *value);
         }
         req.send().await.expect("gateway reachable")
     }
@@ -583,4 +601,195 @@ async fn admin_endpoint_is_absent_without_usage_config() {
 
     let resp = gw.admin_usage(Some(ADMIN_KEY), "").await;
     assert_eq!(resp.status(), 404);
+}
+
+// ---- Phase 3: response cache ---------------------------------------------
+
+const CACHE_CONFIG: &str = "[cache]\nmax_entries = 100\nttl_secs = 60\n";
+
+fn deterministic_body(stream: bool) -> Value {
+    let mut body = chat_body(stream);
+    body["temperature"] = json!(0);
+    body
+}
+
+fn cache_header(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get("x-gateway-cache")
+        .map(|v| v.to_str().unwrap().to_owned())
+}
+
+async fn upstream_calls(upstream: &MockServer) -> usize {
+    upstream.received_requests().await.unwrap().len()
+}
+
+async fn cached_gateway(upstream: &MockServer) -> TestGateway {
+    start_gateway_with(upstream, CACHE_CONFIG, vec![]).await
+}
+
+#[tokio::test]
+async fn identical_deterministic_request_is_served_from_cache_the_second_time() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = cached_gateway(&upstream).await;
+
+    let first = gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+    assert_eq!(first.status(), 200);
+    assert_eq!(cache_header(&first).as_deref(), Some("miss"));
+    let first_body: Value = first.json().await.unwrap();
+
+    let second = gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+    assert_eq!(second.status(), 200);
+    assert_eq!(cache_header(&second).as_deref(), Some("hit"));
+    let second_body: Value = second.json().await.unwrap();
+
+    assert_eq!(first_body["choices"], second_body["choices"]);
+    assert_eq!(first_body["id"], second_body["id"]);
+    assert_eq!(
+        upstream_calls(&upstream).await,
+        1,
+        "second call must not reach upstream"
+    );
+}
+
+#[tokio::test]
+async fn different_requests_do_not_share_cache_entries() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = cached_gateway(&upstream).await;
+
+    gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+    let mut other = deterministic_body(false);
+    other["max_tokens"] = json!(50);
+    let resp = gw.chat(Some(GATEWAY_KEY), other).await;
+
+    assert_eq!(cache_header(&resp).as_deref(), Some("miss"));
+    assert_eq!(upstream_calls(&upstream).await, 2);
+}
+
+#[tokio::test]
+async fn non_deterministic_requests_are_not_cached_unless_the_client_opts_in() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = cached_gateway(&upstream).await;
+
+    let mut hot = chat_body(false);
+    hot["temperature"] = json!(0.7);
+
+    // Default policy: temperature > 0 is never cached.
+    for _ in 0..2 {
+        let resp = gw.chat(Some(GATEWAY_KEY), hot.clone()).await;
+        assert_eq!(cache_header(&resp).as_deref(), Some("miss"));
+    }
+    assert_eq!(upstream_calls(&upstream).await, 2);
+
+    // `X-Gateway-Cache: on` opts in: miss, then hit.
+    let on = [("X-Gateway-Cache", "on")];
+    let first = gw
+        .chat_with_headers(Some(GATEWAY_KEY), &on, hot.clone())
+        .await;
+    let second = gw.chat_with_headers(Some(GATEWAY_KEY), &on, hot).await;
+    assert_eq!(cache_header(&first).as_deref(), Some("miss"));
+    assert_eq!(cache_header(&second).as_deref(), Some("hit"));
+    assert_eq!(upstream_calls(&upstream).await, 3);
+}
+
+#[tokio::test]
+async fn cache_off_header_skips_the_cache_for_a_deterministic_request() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = cached_gateway(&upstream).await;
+
+    gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await; // warms the cache
+    let off = [("X-Gateway-Cache", "off")];
+    let resp = gw
+        .chat_with_headers(Some(GATEWAY_KEY), &off, deterministic_body(false))
+        .await;
+
+    assert_eq!(cache_header(&resp).as_deref(), Some("miss"));
+    assert_eq!(upstream_calls(&upstream).await, 2);
+}
+
+#[tokio::test]
+async fn invalid_cache_header_is_a_400() {
+    let upstream = MockServer::start().await;
+    let gw = cached_gateway(&upstream).await;
+
+    let bad = [("X-Gateway-Cache", "maybe")];
+    let resp = gw
+        .chat_with_headers(Some(GATEWAY_KEY), &bad, deterministic_body(false))
+        .await;
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn streaming_responses_are_not_cached() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, sse_response(STREAM)).await;
+    let gw = cached_gateway(&upstream).await;
+
+    for _ in 0..2 {
+        let resp = gw.chat(Some(GATEWAY_KEY), deterministic_body(true)).await;
+        assert_eq!(resp.status(), 200);
+        assert_eq!(cache_header(&resp).as_deref(), Some("miss"));
+        resp.text().await.unwrap();
+    }
+    assert_eq!(upstream_calls(&upstream).await, 2);
+}
+
+#[tokio::test]
+async fn failed_upstream_responses_are_not_cached() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(
+        &upstream,
+        ResponseTemplate::new(503).set_body_string(ERROR_503),
+    )
+    .await;
+    let gw = cached_gateway(&upstream).await;
+
+    for _ in 0..2 {
+        let resp = gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+        assert_eq!(resp.status(), 502);
+    }
+    assert_eq!(upstream_calls(&upstream).await, 2);
+}
+
+#[tokio::test]
+async fn no_cache_header_when_caching_is_not_configured() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_gateway(&upstream).await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(cache_header(&resp), None);
+}
+
+#[tokio::test]
+async fn cache_hits_are_recorded_in_usage_at_zero_cost() {
+    let upstream = MockServer::start().await;
+    mock_metered_upstream(&upstream).await;
+    let gw = start_metered_gateway_with(&upstream, CACHE_CONFIG).await;
+
+    // 1 miss + 2 hits of the same deterministic request.
+    for _ in 0..3 {
+        let resp = gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+        assert_eq!(resp.status(), 200);
+        resp.text().await.unwrap();
+    }
+    assert_eq!(upstream_calls(&upstream).await, 1);
+
+    let rows = totals(&gw, "").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let row = &rows[0];
+    assert_eq!(row["requests"], 3);
+    assert_eq!(row["cache_hits"], 2);
+    // Hits report the cached response's token counts but cost nothing, so the
+    // total cost is that of the single upstream call: (9 * 1.0 + 7 * 2.0) / 1M.
+    assert_eq!(row["prompt_tokens"], 27);
+    assert_eq!(row["completion_tokens"], 21);
+    let cost = row["cost_usd"].as_f64().unwrap();
+    assert!((cost - 23e-6).abs() < 1e-12, "cost was {cost}");
 }

@@ -23,7 +23,7 @@ impl UsageMeter {
         Self { pricing, sink }
     }
 
-    /// Records one request's usage.
+    /// Records one provider-served request's usage, priced from the table.
     ///
     /// A failing sink is logged at `warn` and otherwise ignored: losing a
     /// usage row is preferable to failing a response the user already paid
@@ -36,13 +36,44 @@ impl UsageMeter {
         usage: Usage,
         started: Instant,
     ) {
+        let cost_usd = self.pricing.cost_usd(provider, model, &usage);
+        self.store(ctx, provider, model, usage, cost_usd, false, started)
+            .await;
+    }
+
+    /// Records a request served from the cache: cost is always 0 because no
+    /// provider was billed. Token counts are those of the cached response, so
+    /// reports show how much was served; `cache_hit` tells them apart.
+    pub async fn record_cache_hit(
+        &self,
+        ctx: &RequestContext,
+        provider: &str,
+        model: &str,
+        usage: Usage,
+        started: Instant,
+    ) {
+        self.store(ctx, provider, model, usage, 0.0, true, started)
+            .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn store(
+        &self,
+        ctx: &RequestContext,
+        provider: &str,
+        model: &str,
+        usage: Usage,
+        cost_usd: f64,
+        cache_hit: bool,
+        started: Instant,
+    ) {
         let record = UsageRecord {
             client: ctx.client.clone(),
             provider: provider.to_owned(),
             model: model.to_owned(),
-            cost_usd: self.pricing.cost_usd(provider, model, &usage),
             usage,
-            cache_hit: false,
+            cost_usd,
+            cache_hit,
             latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
             at: chrono::Utc::now(),
         };
@@ -192,6 +223,7 @@ mod tests {
         RequestContext {
             request_id: "r".into(),
             client: ClientId("c".into()),
+            cache_preference: Default::default(),
         }
     }
 
@@ -236,6 +268,19 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].cost_usd, 7.0);
         assert!(!records[0].cache_hit);
+    }
+
+    #[tokio::test]
+    async fn cache_hit_is_free_and_flagged() {
+        let sink = Arc::new(MemorySink::default());
+        let meter = UsageMeter::new(Arc::new(FlatPrice), sink.clone());
+        meter
+            .record_cache_hit(&ctx(), "p", "m", usage(), Instant::now())
+            .await;
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records[0].cost_usd, 0.0);
+        assert!(records[0].cache_hit);
+        assert_eq!(records[0].usage, usage());
     }
 
     #[tokio::test]
