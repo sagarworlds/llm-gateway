@@ -1,11 +1,8 @@
 //! Adapter for OpenAI (and OpenAI-compatible) chat completion APIs.
 
-use std::collections::VecDeque;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use bytes::Bytes;
-use futures::stream::BoxStream;
 use futures::StreamExt;
 use gateway_core::glob::glob_match;
 use gateway_core::{
@@ -13,8 +10,9 @@ use gateway_core::{
 };
 use serde::Deserialize;
 
-use crate::http::{from_status, from_transport_error};
+use crate::http::{invalid_response, send_checked};
 use crate::sse::SseDecoder;
+use crate::stream::{chat_stream, FrameError, FrameParser, ParsedFrame};
 
 /// Construction parameters for [`OpenAiProvider`].
 pub struct OpenAiSettings {
@@ -54,48 +52,17 @@ impl OpenAiProvider {
         }
     }
 
-    fn error(&self, status: Option<u16>, message: impl Into<String>) -> ProviderError {
-        ProviderError {
-            provider: self.name.clone(),
-            status,
-            message: message.into(),
-            retryable: false,
-        }
-    }
-
-    /// Sends the request and returns the response only if it is a success.
     async fn send(
         &self,
         req: &ChatRequest,
         whole_call_timeout: bool,
     ) -> Result<reqwest::Response, ProviderError> {
-        let mut builder = self
+        let request = self
             .client
             .post(&self.endpoint)
             .bearer_auth(&self.api_key)
             .json(req);
-        if whole_call_timeout {
-            builder = builder.timeout(self.timeout);
-        }
-        let resp = tokio::time::timeout(self.timeout, builder.send())
-            .await
-            .map_err(|_| ProviderError {
-                provider: self.name.clone(),
-                status: None,
-                message: format!("timed out after {:?} waiting for upstream", self.timeout),
-                retryable: true,
-            })?
-            .map_err(|e| from_transport_error(&self.name, &e))?;
-
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(resp);
-        }
-        let body = resp
-            .text()
-            .await
-            .unwrap_or_else(|e| format!("<unreadable body: {e}>"));
-        Err(from_status(&self.name, status.as_u16(), &body))
+        send_checked(&self.name, request, self.timeout, whole_call_timeout).await
     }
 }
 
@@ -114,93 +81,41 @@ impl LlmProvider for OpenAiProvider {
         let wire: WireResponse = resp
             .json()
             .await
-            .map_err(|e| self.error(None, format!("invalid upstream response: {e}")))?;
+            .map_err(|e| invalid_response(&self.name, e))?;
         wire.into_response(&self.name)
-            .ok_or_else(|| self.error(None, "upstream response contained no choices"))
+            .ok_or_else(|| invalid_response(&self.name, "no choices"))
     }
 
     async fn stream(&self, req: &ChatRequest) -> Result<ChatStream, ProviderError> {
         let resp = self.send(req, false).await?;
-        let state = StreamState {
-            provider: self.name.clone(),
-            bytes: resp.bytes_stream().boxed(),
-            decoder: SseDecoder::default(),
-            pending: VecDeque::new(),
-            finished: false,
-        };
-        Ok(Box::pin(futures::stream::unfold(state, next_item)))
+        Ok(chat_stream(
+            self.name.clone(),
+            resp.bytes_stream().boxed(),
+            Box::<SseDecoder>::default(),
+            Box::new(OpenAiFrames),
+        ))
     }
 }
 
-/// Mutable state of an in-flight upstream SSE stream.
-struct StreamState {
-    provider: String,
-    bytes: BoxStream<'static, Result<Bytes, reqwest::Error>>,
-    decoder: SseDecoder,
-    /// Items decoded from the latest network chunk, not yet yielded.
-    pending: VecDeque<Result<ChatChunk, ProviderError>>,
-    /// Set after `[DONE]` or an error; nothing more is read from upstream.
-    finished: bool,
-}
+/// OpenAI streams `data: {chunk}` events and ends with `data: [DONE]`.
+struct OpenAiFrames;
 
-impl StreamState {
-    fn fail(&mut self, retryable: bool, message: String) {
-        self.finished = true;
-        self.pending.push_back(Err(ProviderError {
-            provider: self.provider.clone(),
-            status: None,
-            message,
-            retryable,
-        }));
-    }
-
-    /// Converts decoded SSE payloads into chunks, stopping at `[DONE]`.
-    fn accept_events(&mut self, events: Vec<String>) {
-        for data in events {
-            if data.trim() == "[DONE]" {
-                self.finished = true;
-                return;
-            }
-            match parse_chunk(&data) {
-                Ok(chunk) => self.pending.push_back(Ok(chunk)),
-                Err(e) => {
-                    self.fail(false, format!("invalid upstream stream chunk: {e}"));
-                    return;
-                }
-            }
+impl FrameParser for OpenAiFrames {
+    fn parse(&mut self, frame: &str) -> Result<ParsedFrame, FrameError> {
+        if frame.trim() == "[DONE]" {
+            return Ok(ParsedFrame {
+                chunks: vec![],
+                done: true,
+            });
         }
-    }
-}
-
-async fn next_item(mut st: StreamState) -> Option<(Result<ChatChunk, ProviderError>, StreamState)> {
-    loop {
-        if let Some(item) = st.pending.pop_front() {
-            return Some((item, st));
-        }
-        if st.finished {
-            return None;
-        }
-        match st.bytes.next().await {
-            Some(Ok(bytes)) => match st.decoder.push(&bytes) {
-                Ok(events) => st.accept_events(events),
-                Err(e) => st.fail(false, format!("upstream sent invalid UTF-8: {e}")),
-            },
-            Some(Err(e)) => {
-                let message = format!("upstream stream interrupted: {e}");
-                st.fail(true, message);
-            }
-            None => {
-                // A clean OpenAI stream always ends with `[DONE]`; ending
-                // without it means the response was truncated.
-                match st.decoder.finish() {
-                    Ok(events) => st.accept_events(events),
-                    Err(e) => st.fail(false, format!("upstream sent invalid UTF-8: {e}")),
-                }
-                if !st.finished {
-                    st.fail(true, "upstream stream ended before [DONE]".to_owned());
-                }
-            }
-        }
+        let chunk = parse_chunk(frame).map_err(|e| FrameError {
+            message: format!("invalid upstream stream chunk: {e}"),
+            retryable: false,
+        })?;
+        Ok(ParsedFrame {
+            chunks: vec![chunk],
+            done: false,
+        })
     }
 }
 
@@ -223,7 +138,7 @@ struct WireChoice {
 
 #[derive(Deserialize)]
 struct WireMessage {
-    // `null` when the model answered with tool calls, which v1 does not translate.
+    // `null` when the model answered with tool calls, which are not translated.
     content: Option<String>,
 }
 
@@ -250,6 +165,13 @@ struct WireChunk {
     #[serde(default)]
     choices: Vec<WireChunkChoice>,
     usage: Option<Usage>,
+    /// Present when the upstream reports a failure in-band.
+    error: Option<WireError>,
+}
+
+#[derive(Deserialize)]
+struct WireError {
+    message: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -268,9 +190,18 @@ struct WireDelta {
 /// Parses one `data:` payload of an OpenAI stream into a [`ChatChunk`].
 ///
 /// The final usage chunk has an empty `choices` array, which maps to a chunk
-/// with only `usage` set.
+/// with only `usage` set. An in-band `{"error": ...}` payload is an error,
+/// not an empty chunk.
 fn parse_chunk(data: &str) -> Result<ChatChunk, serde_json::Error> {
+    use serde::de::Error;
+
     let wire: WireChunk = serde_json::from_str(data)?;
+    if let Some(error) = wire.error {
+        return Err(serde_json::Error::custom(format!(
+            "upstream reported an error: {}",
+            error.message.unwrap_or_else(|| "unknown error".to_owned())
+        )));
+    }
     let choice = wire.choices.into_iter().next();
     let (delta, finish_reason) = match choice {
         Some(c) => (c.delta, c.finish_reason),
@@ -344,6 +275,26 @@ mod tests {
     #[test]
     fn rejects_malformed_chunk() {
         assert!(parse_chunk("not json").is_err());
+    }
+
+    #[test]
+    fn in_band_errors_are_errors_not_empty_chunks() {
+        let err =
+            parse_chunk(r#"{"error":{"message":"The server had an error","type":"server_error"}}"#)
+                .unwrap_err();
+        assert!(err.to_string().contains("The server had an error"), "{err}");
+    }
+
+    #[test]
+    fn frame_parser_ends_on_done_marker() {
+        let mut parser = OpenAiFrames;
+        assert!(parser.parse("[DONE]").unwrap().done);
+        let parsed = parser
+            .parse(r#"{"id":"c","model":"m","choices":[{"delta":{"content":"x"}}]}"#)
+            .unwrap();
+        assert!(!parsed.done);
+        assert_eq!(parsed.chunks.len(), 1);
+        assert!(!parser.parse("{ nope").unwrap_err().retryable);
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter), Phase 3 (response cache) and Phase 4 (rate limiter) and Phase 5 (PII redaction).
+//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter), Phase 3 (response cache) and Phase 4 (rate limiter) Phase 5 (PII redaction) and Phase 6 (more providers, fallback).
 //!
 //! Each test starts the real `gateway-server` binary (so config loading and
 //! the composition root are exercised) against a wiremock "OpenAI" upstream.
@@ -18,6 +18,7 @@ const GATEWAY_KEY: &str = "gw-test-key";
 const UPSTREAM_KEY: &str = "sk-upstream-test";
 const ADMIN_KEY: &str = "admin-test-key";
 const OTHER_KEY: &str = "gw-other-key";
+const ANTHROPIC_KEY: &str = "sk-anthropic-test";
 
 const COMPLETION: &str = include_str!("fixtures/chat_completion.json");
 const STREAM: &str = include_str!("fixtures/chat_stream.sse");
@@ -72,11 +73,14 @@ fn free_port() -> u16 {
     listener.local_addr().expect("local addr").port()
 }
 
-fn write_config(listen: &str, upstream: &str, client_extra: &str, extra: &str) -> PathBuf {
+fn write_config_text(text: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("gw-e2e-{}.toml", uuid::Uuid::new_v4()));
-    std::fs::write(&path, config_toml(listen, upstream, client_extra, extra))
-        .expect("write config");
+    std::fs::write(&path, text).expect("write config");
     path
+}
+
+fn write_config(listen: &str, upstream: &str, client_extra: &str, extra: &str) -> PathBuf {
+    write_config_text(&config_toml(listen, upstream, client_extra, extra))
 }
 
 fn gateway_command(config: &PathBuf) -> Command {
@@ -86,6 +90,7 @@ fn gateway_command(config: &PathBuf) -> Command {
         .env("GW_TEST_UPSTREAM_KEY", UPSTREAM_KEY)
         .env("GW_TEST_ADMIN_KEY", ADMIN_KEY)
         .env("GW_TEST_KEY_OTHER", OTHER_KEY)
+        .env("GW_TEST_ANTHROPIC_KEY", ANTHROPIC_KEY)
         .env("RUST_LOG", "warn")
         .kill_on_drop(true)
         .stdin(Stdio::null());
@@ -142,8 +147,21 @@ async fn start_gateway_full(
     extra_config: &str,
     scratch_files: Vec<PathBuf>,
 ) -> TestGateway {
+    start_gateway_text(
+        |listen| config_toml(listen, &upstream.uri(), client_extra, extra_config),
+        scratch_files,
+    )
+    .await
+}
+
+/// Starts a gateway from a complete config; `make_config` receives the
+/// `host:port` it must listen on.
+async fn start_gateway_text(
+    make_config: impl FnOnce(&str) -> String,
+    scratch_files: Vec<PathBuf>,
+) -> TestGateway {
     let listen = format!("127.0.0.1:{}", free_port());
-    let config_path = write_config(&listen, &upstream.uri(), client_extra, extra_config);
+    let config_path = write_config_text(&make_config(&listen));
     let child = gateway_command(&config_path)
         .spawn()
         .expect("spawn gateway binary");
@@ -1254,4 +1272,614 @@ async fn logs_never_contain_original_values() {
         "expected the debug line: {logs}"
     );
     assert_no_secrets(&logs, "log output");
+}
+
+// ---- Phase 6: Anthropic + Ollama adapters and fallback routing -------------
+
+const ANTHROPIC_MESSAGE: &str = include_str!("fixtures/anthropic_message.json");
+const ANTHROPIC_STREAM: &str = include_str!("fixtures/anthropic_stream.sse");
+const OLLAMA_CHAT: &str = include_str!("fixtures/ollama_chat.json");
+const OLLAMA_STREAM: &str = include_str!("fixtures/ollama_stream.ndjson");
+const OPENAI_ERROR_400: &str = include_str!("fixtures/openai_error_400.json");
+
+/// `[server]` plus the `test-client` client.
+fn gateway_header(listen: &str) -> String {
+    format!(
+        "[server]\nlisten = \"{listen}\"\n\n\
+         [[clients]]\nid = \"test-client\"\napi_key_env = \"GW_TEST_KEY\"\n"
+    )
+}
+
+fn openai_provider(name: &str, upstream: &MockServer, models: &str) -> String {
+    format!(
+        "\n[[providers]]\nname = \"{name}\"\nkind = \"openai\"\n\
+         base_url = \"{}/v1\"\napi_key_env = \"GW_TEST_UPSTREAM_KEY\"\n\
+         models = [{models}]\ntimeout_secs = 5\n",
+        upstream.uri()
+    )
+}
+
+fn anthropic_provider(name: &str, upstream: &MockServer, models: &str) -> String {
+    format!(
+        "\n[[providers]]\nname = \"{name}\"\nkind = \"anthropic\"\n\
+         base_url = \"{}\"\napi_key_env = \"GW_TEST_ANTHROPIC_KEY\"\n\
+         models = [{models}]\ntimeout_secs = 5\n",
+        upstream.uri()
+    )
+}
+
+/// Ollama needs no `api_key_env`.
+fn ollama_provider(name: &str, upstream: &MockServer, models: &str) -> String {
+    format!(
+        "\n[[providers]]\nname = \"{name}\"\nkind = \"ollama\"\n\
+         base_url = \"{}\"\nmodels = [{models}]\ntimeout_secs = 5\n",
+        upstream.uri()
+    )
+}
+
+/// Starts a gateway whose config is the header, the given provider blocks and
+/// `tail` (routing, cache, usage, ...).
+async fn start_with_providers(providers: &[String], tail: &str) -> TestGateway {
+    let providers = providers.concat();
+    let tail = tail.to_owned();
+    start_gateway_text(
+        move |listen| format!("{}{providers}{tail}", gateway_header(listen)),
+        vec![],
+    )
+    .await
+}
+
+fn provider_header(resp: &reqwest::Response) -> Option<String> {
+    resp.headers()
+        .get("x-gateway-provider")
+        .map(|v| v.to_str().unwrap().to_owned())
+}
+
+async fn mock_openai_status(server: &MockServer, status: u16, body: &str) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(status)
+                .set_body_raw(body.as_bytes().to_vec(), "application/json"),
+        )
+        .mount(server)
+        .await;
+}
+
+async fn received_json(server: &MockServer, index: usize) -> Value {
+    let requests = server.received_requests().await.unwrap();
+    serde_json::from_slice(&requests[index].body).expect("JSON request body")
+}
+
+fn sse_text(body: &str) -> String {
+    sse_data(body)
+        .iter()
+        .filter(|e| e.as_str() != "[DONE]")
+        .filter_map(|e| serde_json::from_str::<Value>(e).ok())
+        .filter_map(|c| {
+            c["choices"][0]["delta"]["content"]
+                .as_str()
+                .map(str::to_owned)
+        })
+        .collect()
+}
+
+const FALLBACK_RULES: &str =
+    "\n[routing]\nrules = [{ model = \"gpt-*\", providers = [\"primary\", \"secondary\"] }]\n";
+
+/// Two OpenAI-kind providers, `primary` then `secondary`, for any `gpt-*` model.
+async fn fallback_gateway(primary: &MockServer, secondary: &MockServer, tail: &str) -> TestGateway {
+    start_with_providers(
+        &[
+            openai_provider("primary", primary, "\"gpt-*\""),
+            openai_provider("secondary", secondary, "\"gpt-*\""),
+        ],
+        &format!("{FALLBACK_RULES}{tail}"),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn primary_503_falls_back_and_the_request_succeeds() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(&primary, &secondary, "").await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(provider_header(&resp).as_deref(), Some("secondary"));
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(
+        body["choices"][0]["message"]["content"],
+        "Hello! How can I help?"
+    );
+    assert_eq!(upstream_calls(&primary).await, 1);
+    assert_eq!(upstream_calls(&secondary).await, 1);
+}
+
+#[tokio::test]
+async fn primary_400_is_passed_through_without_trying_the_fallback() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 400, OPENAI_ERROR_400).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(&primary, &secondary, "").await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+
+    assert_eq!(
+        resp.status(),
+        400,
+        "the provider's refusal is passed through"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(message.contains("temperature"), "{message}");
+    assert!(message.starts_with("primary:"), "{message}");
+    assert_eq!(
+        upstream_calls(&secondary).await,
+        0,
+        "no fallback after a 400"
+    );
+}
+
+#[tokio::test]
+async fn rate_limited_primary_also_falls_back() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 429, ERROR_503).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(&primary, &secondary, "").await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(provider_header(&resp).as_deref(), Some("secondary"));
+}
+
+#[tokio::test]
+async fn when_every_provider_fails_the_502_names_each_attempt() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    mock_openai_status(&secondary, 500, ERROR_503).await;
+    let gw = fallback_gateway(&primary, &secondary, "").await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+    assert_eq!(resp.status(), 502);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "upstream_error");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("primary") && message.contains("secondary"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn a_rejection_after_a_transient_failure_is_not_blamed_on_the_client() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    mock_openai_status(&secondary, 400, OPENAI_ERROR_400).await;
+    let gw = fallback_gateway(&primary, &secondary, "").await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+    assert_eq!(resp.status(), 502, "the real problem is the primary outage");
+}
+
+#[tokio::test]
+async fn streams_fall_back_before_the_first_chunk_is_sent() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    mock_upstream_chat(&secondary, sse_response(STREAM)).await;
+    let gw = fallback_gateway(&primary, &secondary, "").await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(true)).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(provider_header(&resp).as_deref(), Some("secondary"));
+    assert_eq!(sse_text(&resp.text().await.unwrap()), "Hello there");
+}
+
+#[tokio::test]
+async fn a_stream_rejected_by_the_primary_is_passed_through() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 400, OPENAI_ERROR_400).await;
+    mock_upstream_chat(&secondary, sse_response(STREAM)).await;
+    let gw = fallback_gateway(&primary, &secondary, "").await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(true)).await;
+    assert_eq!(resp.status(), 400);
+    assert_eq!(upstream_calls(&secondary).await, 0);
+}
+
+#[tokio::test]
+async fn ollama_serves_as_a_translated_fallback_for_openai() {
+    let primary = MockServer::start().await;
+    let ollama = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(json_response(OLLAMA_CHAT))
+        .mount(&ollama)
+        .await;
+    let gw = start_with_providers(
+        &[
+            openai_provider("primary", &primary, "\"gpt-*\""),
+            ollama_provider("ollama", &ollama, "\"llama*\""),
+        ],
+        "\n[routing]\nrules = [{ model = \"gpt-*\", providers = [\"primary\", \"ollama\"] }]\n",
+    )
+    .await;
+
+    let mut body = chat_body(false);
+    body["max_tokens"] = json!(50);
+    body["temperature"] = json!(0.2);
+    let resp = gw.chat(Some(GATEWAY_KEY), body).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(provider_header(&resp).as_deref(), Some("ollama"));
+    let reply: Value = resp.json().await.unwrap();
+    assert_eq!(
+        reply["choices"][0]["message"]["content"],
+        "Hello from Ollama"
+    );
+    assert_eq!(reply["choices"][0]["finish_reason"], "stop");
+    assert_eq!(reply["usage"]["prompt_tokens"], 8);
+    assert_eq!(reply["usage"]["completion_tokens"], 4);
+
+    // The request was translated to Ollama's shape.
+    let sent = received_json(&ollama, 0).await;
+    assert_eq!(sent["model"], "gpt-4o-mini");
+    assert_eq!(sent["stream"], false);
+    assert_eq!(sent["options"]["num_predict"], 50);
+    assert_eq!(sent["options"]["temperature"], 0.2);
+    assert!(sent.get("max_tokens").is_none());
+}
+
+#[tokio::test]
+async fn anthropic_requests_and_responses_are_translated() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(json_response(ANTHROPIC_MESSAGE))
+        .mount(&upstream)
+        .await;
+    let gw = start_with_providers(
+        &[anthropic_provider("anthropic", &upstream, "\"claude-*\"")],
+        "",
+    )
+    .await;
+
+    let resp = gw
+        .chat(
+            Some(GATEWAY_KEY),
+            json!({
+                "model": "claude-3-5-haiku",
+                "messages": [
+                    { "role": "system", "content": "Be brief." },
+                    { "role": "user", "content": "Say hello" },
+                ],
+                "stop": "END",
+            }),
+        )
+        .await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(provider_header(&resp).as_deref(), Some("anthropic"));
+    let reply: Value = resp.json().await.unwrap();
+    assert_eq!(reply["object"], "chat.completion");
+    assert_eq!(reply["choices"][0]["message"]["role"], "assistant");
+    assert_eq!(
+        reply["choices"][0]["message"]["content"],
+        "Hello from Claude"
+    );
+    assert_eq!(reply["choices"][0]["finish_reason"], "stop");
+    assert_eq!(reply["usage"]["prompt_tokens"], 10);
+    assert_eq!(reply["usage"]["completion_tokens"], 5);
+    assert_eq!(reply["usage"]["total_tokens"], 15);
+
+    // What Anthropic received: its own auth headers, system as a top-level
+    // field, a mandatory max_tokens, and `stop` renamed.
+    let request = &upstream.received_requests().await.unwrap()[0];
+    assert_eq!(request.headers["x-api-key"], ANTHROPIC_KEY);
+    assert_eq!(request.headers["anthropic-version"], "2023-06-01");
+    assert!(
+        request.headers.get("authorization").is_none(),
+        "the gateway key must not be forwarded"
+    );
+    let sent = received_json(&upstream, 0).await;
+    assert_eq!(sent["system"], "Be brief.");
+    assert_eq!(
+        sent["messages"],
+        json!([{ "role": "user", "content": "Say hello" }])
+    );
+    assert_eq!(sent["max_tokens"], 4096);
+    assert_eq!(sent["stop_sequences"], json!(["END"]));
+    assert!(sent.get("stop").is_none());
+}
+
+/// `[usage]`/`[admin]`/`[pricing]` config text plus the files to clean up.
+fn usage_config() -> (String, Vec<PathBuf>) {
+    let db = std::env::temp_dir().join(format!("gw-e2e-{}.db", uuid::Uuid::new_v4()));
+    let text = format!(
+        "\n[usage]\nsqlite_path = \"{}\"\n\n[admin]\napi_key_env = \"GW_TEST_ADMIN_KEY\"\n\n\
+         [pricing]\n\"anthropic/claude-*\" = {{ input = 1.0, output = 2.0 }}\n\
+         \"secondary/gpt-*\" = {{ input = 1.0, output = 2.0 }}\n",
+        db.display()
+    );
+    let scratch = ["", "-wal", "-shm"]
+        .iter()
+        .map(|suffix| PathBuf::from(format!("{}{suffix}", db.display())))
+        .collect();
+    (text, scratch)
+}
+
+async fn start_with_providers_and_usage(providers: &[String], tail: &str) -> TestGateway {
+    let (usage, scratch) = usage_config();
+    let providers = providers.concat();
+    let tail = format!("{tail}{usage}");
+    start_gateway_text(
+        move |listen| format!("{}{providers}{tail}", gateway_header(listen)),
+        scratch,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn anthropic_streams_are_translated_and_metered() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(sse_response(ANTHROPIC_STREAM))
+        .mount(&upstream)
+        .await;
+    let gw = start_with_providers_and_usage(
+        &[anthropic_provider("anthropic", &upstream, "\"claude-*\"")],
+        "",
+    )
+    .await;
+
+    let ask = |include_usage: bool| {
+        let mut body = json!({
+            "model": "claude-3-5-haiku",
+            "stream": true,
+            "messages": [{ "role": "user", "content": "Say hello" }],
+        });
+        if include_usage {
+            body["stream_options"] = json!({ "include_usage": true });
+        }
+        body
+    };
+
+    // Client that did not ask for usage: it never sees a usage chunk.
+    let plain = gw.chat(Some(GATEWAY_KEY), ask(false)).await;
+    assert_eq!(provider_header(&plain).as_deref(), Some("anthropic"));
+    let plain = plain.text().await.unwrap();
+    assert_eq!(sse_text(&plain), "Hello from Claude");
+    assert!(!plain.contains("\"usage\""), "{plain}");
+
+    // Client that asked: the final chunk carries OpenAI-style usage.
+    let asked = gw
+        .chat(Some(GATEWAY_KEY), ask(true))
+        .await
+        .text()
+        .await
+        .unwrap();
+    let events = sse_data(&asked);
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+    let chunks: Vec<Value> = events[..events.len() - 1]
+        .iter()
+        .map(|e| serde_json::from_str(e).unwrap())
+        .collect();
+    assert_eq!(chunks[0]["choices"][0]["delta"]["role"], "assistant");
+    assert!(chunks
+        .iter()
+        .any(|c| c["choices"][0]["finish_reason"] == "stop"));
+    let last = chunks.last().unwrap();
+    assert_eq!(last["usage"]["prompt_tokens"], 12);
+    assert_eq!(last["usage"]["completion_tokens"], 6);
+
+    // Anthropic would reject OpenAI-only options, so none were forwarded.
+    let sent = received_json(&upstream, 1).await;
+    assert_eq!(sent["stream"], true);
+    assert!(sent.get("stream_options").is_none());
+
+    // Both calls were metered from Anthropic's own counts.
+    let rows = totals(&gw, "").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["provider"], "anthropic");
+    assert_eq!(rows[0]["requests"], 2);
+    assert_eq!(rows[0]["prompt_tokens"], 24);
+    assert_eq!(rows[0]["completion_tokens"], 12);
+    let cost = rows[0]["cost_usd"].as_f64().unwrap();
+    assert!((cost - 48e-6).abs() < 1e-12, "cost was {cost}"); // 2 * (12*1 + 6*2) / 1M
+}
+
+#[tokio::test]
+async fn ollama_serves_requests_directly_streaming_and_not() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .and(body_partial_json(json!({ "stream": false })))
+        .respond_with(json_response(OLLAMA_CHAT))
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .and(body_partial_json(json!({ "stream": true })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(OLLAMA_STREAM.as_bytes().to_vec(), "application/x-ndjson"),
+        )
+        .mount(&upstream)
+        .await;
+    let gw = start_with_providers(&[ollama_provider("ollama", &upstream, "\"llama*\"")], "").await;
+
+    let mut plain = chat_body(false);
+    plain["model"] = json!("llama3.1");
+    let resp = gw.chat(Some(GATEWAY_KEY), plain).await;
+    assert_eq!(provider_header(&resp).as_deref(), Some("ollama"));
+    let reply: Value = resp.json().await.unwrap();
+    assert_eq!(
+        reply["choices"][0]["message"]["content"],
+        "Hello from Ollama"
+    );
+
+    let mut streamed = chat_body(true);
+    streamed["model"] = json!("llama3.1");
+    streamed["stream_options"] = json!({ "include_usage": true });
+    let resp = gw.chat(Some(GATEWAY_KEY), streamed).await;
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    assert_eq!(sse_text(&body), "Hello from Ollama");
+    let events = sse_data(&body);
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"));
+    let last: Value = serde_json::from_str(&events[events.len() - 2]).unwrap();
+    assert_eq!(last["usage"]["prompt_tokens"], 8);
+    assert_eq!(last["usage"]["completion_tokens"], 4);
+
+    // No key is configured for Ollama, so none is sent; and Ollama does not
+    // get OpenAI-only fields.
+    let requests = upstream.received_requests().await.unwrap();
+    assert!(requests
+        .iter()
+        .all(|r| r.headers.get("authorization").is_none()));
+    let sent = received_json(&upstream, 1).await;
+    assert!(sent.get("stream_options").is_none());
+}
+
+#[tokio::test]
+async fn rules_apply_to_their_models_and_other_models_use_provider_lists() {
+    let openai = MockServer::start().await;
+    let anthropic = MockServer::start().await;
+    mock_openai_status(&openai, 200, COMPLETION).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(json_response(ANTHROPIC_MESSAGE))
+        .mount(&anthropic)
+        .await;
+    let gw = start_with_providers(
+        &[
+            openai_provider("openai", &openai, "\"gpt-*\""),
+            anthropic_provider("anthropic", &anthropic, "\"claude-*\""),
+        ],
+        // A rule for claude only; gpt models fall through to the provider list.
+        "\n[routing]\nrules = [{ model = \"claude-*\", providers = [\"anthropic\"] }]\n",
+    )
+    .await;
+
+    let gpt = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+    assert_eq!(provider_header(&gpt).as_deref(), Some("openai"));
+
+    let mut claude = chat_body(false);
+    claude["model"] = json!("claude-3-5-haiku");
+    let claude = gw.chat(Some(GATEWAY_KEY), claude).await;
+    assert_eq!(provider_header(&claude).as_deref(), Some("anthropic"));
+
+    let mut unknown = chat_body(false);
+    unknown["model"] = json!("mystery-1");
+    assert_eq!(gw.chat(Some(GATEWAY_KEY), unknown).await.status(), 404);
+}
+
+#[tokio::test]
+async fn usage_is_recorded_under_the_provider_that_actually_served_the_request() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let (usage, scratch) = usage_config();
+    let gw = start_gateway_text(
+        |listen| {
+            format!(
+                "{}{}{}{FALLBACK_RULES}{usage}",
+                gateway_header(listen),
+                openai_provider("primary", &primary, "\"gpt-*\""),
+                openai_provider("secondary", &secondary, "\"gpt-*\""),
+            )
+        },
+        scratch,
+    )
+    .await;
+
+    gw.chat(Some(GATEWAY_KEY), chat_body(false))
+        .await
+        .text()
+        .await
+        .unwrap();
+
+    let rows = totals(&gw, "").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["provider"], "secondary");
+    assert_eq!(rows[0]["prompt_tokens"], 9);
+}
+
+#[tokio::test]
+async fn a_cache_hit_reports_the_provider_that_originally_answered() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(&primary, &secondary, CACHE_CONFIG).await;
+
+    let first = gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+    assert_eq!(cache_header(&first).as_deref(), Some("miss"));
+    assert_eq!(provider_header(&first).as_deref(), Some("secondary"));
+
+    let second = gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+    assert_eq!(cache_header(&second).as_deref(), Some("hit"));
+    assert_eq!(provider_header(&second).as_deref(), Some("secondary"));
+    assert_eq!(upstream_calls(&primary).await, 1);
+    assert_eq!(upstream_calls(&secondary).await, 1);
+}
+
+#[tokio::test]
+async fn invalid_provider_and_routing_config_stops_startup_with_a_clear_message() {
+    let upstream = "http://127.0.0.1:1";
+    let provider = |kind: &str, key: &str| {
+        format!(
+            "\n[[providers]]\nname = \"p\"\nkind = \"{kind}\"\nbase_url = \"{upstream}\"\n\
+             {key}models = [\"x*\"]\n"
+        )
+    };
+    for (providers, tail, expected) in [
+        // A rule naming a provider that does not exist.
+        (
+            provider("ollama", ""),
+            "\n[routing]\nrules = [{ model = \"x*\", providers = [\"nope\"] }]\n",
+            "nope",
+        ),
+        // Anthropic and OpenAI need keys; only Ollama may go without.
+        (provider("anthropic", ""), "", "api_key_env"),
+        (provider("openai", ""), "", "api_key_env"),
+        // A named key variable that is not set.
+        (
+            provider("anthropic", "api_key_env = \"GW_TEST_UNSET_VAR\"\n"),
+            "",
+            "GW_TEST_UNSET_VAR",
+        ),
+    ] {
+        let config = write_config_text(&format!(
+            "{}{providers}{tail}",
+            gateway_header("127.0.0.1:0")
+        ));
+        let output = gateway_command(&config)
+            .output()
+            .await
+            .expect("run gateway binary");
+        let _ = std::fs::remove_file(&config);
+
+        assert!(!output.status.success(), "{tail} {expected}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected),
+            "expected `{expected}` in: {stderr}"
+        );
+    }
 }

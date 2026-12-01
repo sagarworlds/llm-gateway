@@ -44,6 +44,8 @@ pub struct Config {
     pub usage: Option<UsageConfig>,
     /// Credentials for `/admin/*`; requires `[usage]`.
     pub admin: Option<AdminConfig>,
+    /// Absent = route by each provider's `models` list, in config order.
+    pub routing: Option<RoutingConfig>,
     /// Absent (or `enabled = false`) = response caching disabled.
     pub cache: Option<CacheConfig>,
     /// Absent (or `enabled = false`) = PII redaction disabled.
@@ -51,6 +53,24 @@ pub struct Config {
     /// `"provider/model"` (globs allowed) → USD per 1M tokens.
     #[serde(default)]
     pub pricing: BTreeMap<String, PriceConfig>,
+}
+
+/// `[routing]` section.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingConfig {
+    /// Checked in order; the first rule whose `model` glob matches wins.
+    pub rules: Vec<RoutingRuleConfig>,
+}
+
+/// One routing rule: `{ model = "gpt-*", providers = ["openai", "ollama"] }`.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoutingRuleConfig {
+    /// Glob over the requested model name.
+    pub model: String,
+    /// Provider names, first = preferred, the rest = fallbacks.
+    pub providers: Vec<String>,
 }
 
 /// `[redaction]` section.
@@ -158,11 +178,21 @@ pub struct RateLimitConfig {
     pub burst: u32,
 }
 
-/// Supported upstream provider kinds. Anthropic and Ollama arrive in Phase 6.
+/// Supported upstream provider kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ProviderKind {
     Openai,
+    Anthropic,
+    Ollama,
+}
+
+impl ProviderKind {
+    /// Whether the provider cannot be used without an API key. Ollama is
+    /// normally unauthenticated.
+    fn requires_api_key(self) -> bool {
+        !matches!(self, ProviderKind::Ollama)
+    }
 }
 
 /// A `[[providers]]` entry.
@@ -172,7 +202,8 @@ pub struct ProviderConfig {
     pub name: String,
     pub kind: ProviderKind,
     pub base_url: String,
-    pub api_key_env: String,
+    /// Required for `openai` and `anthropic`; optional for `ollama`.
+    pub api_key_env: Option<String>,
     pub models: Vec<String>,
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
@@ -196,9 +227,17 @@ pub struct ResolvedProvider {
     pub name: String,
     pub kind: ProviderKind,
     pub base_url: String,
-    pub api_key: String,
+    /// `None` only for kinds that need no key.
+    pub api_key: Option<String>,
     pub models: Vec<String>,
     pub timeout: Duration,
+}
+
+/// A validated routing rule.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedRoutingRule {
+    pub model: String,
+    pub providers: Vec<String>,
 }
 
 /// A custom redaction pattern, as configured.
@@ -239,6 +278,8 @@ pub struct ResolvedConfig {
     pub listen: String,
     pub clients: Vec<ResolvedClient>,
     pub providers: Vec<ResolvedProvider>,
+    /// Empty when no `[routing]` section is configured.
+    pub routing_rules: Vec<ResolvedRoutingRule>,
     /// SQLite path, when metering is enabled.
     pub usage_sqlite_path: Option<String>,
     /// Admin API key, when the admin endpoint is enabled.
@@ -313,7 +354,11 @@ impl Config {
             .providers
             .into_iter()
             .map(|p| {
-                let api_key = require_env(env, &p.api_key_env, &format!("provider `{}`", p.name))?;
+                let api_key = p
+                    .api_key_env
+                    .as_deref()
+                    .map(|var| require_env(env, var, &format!("provider `{}`", p.name)))
+                    .transpose()?;
                 Ok(ResolvedProvider {
                     name: p.name,
                     kind: p.kind,
@@ -351,6 +396,18 @@ impl Config {
             listen: self.server.listen,
             clients,
             providers,
+            routing_rules: self
+                .routing
+                .map(|r| {
+                    r.rules
+                        .into_iter()
+                        .map(|rule| ResolvedRoutingRule {
+                            model: rule.model,
+                            providers: rule.providers,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default(),
             usage_sqlite_path: self.usage.map(|u| u.sqlite_path),
             admin_api_key,
             pricing,
@@ -427,11 +484,56 @@ impl Config {
             if p.models.is_empty() {
                 return invalid(format!("provider `{}`: `models` must not be empty", p.name));
             }
+            if p.kind.requires_api_key() && p.api_key_env.is_none() {
+                return invalid(format!(
+                    "provider `{}`: `api_key_env` is required for kind {:?}",
+                    p.name, p.kind
+                ));
+            }
             if p.timeout_secs == 0 {
                 return invalid(format!("provider `{}`: timeout_secs must be > 0", p.name));
             }
         }
+        self.validate_routing()?;
         self.validate_metering()
+    }
+
+    /// Every rule needs a model pattern and at least one known, distinct provider.
+    fn validate_routing(&self) -> Result<(), ConfigError> {
+        let Some(routing) = &self.routing else {
+            return Ok(());
+        };
+        let known: HashSet<&str> = self.providers.iter().map(|p| p.name.as_str()).collect();
+        for (index, rule) in routing.rules.iter().enumerate() {
+            let at = format!("routing.rules[{index}]");
+            if rule.model.trim().is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "{at}: `model` must not be empty"
+                )));
+            }
+            if rule.providers.is_empty() {
+                return Err(ConfigError::Invalid(format!(
+                    "{at} (`{}`): `providers` must not be empty",
+                    rule.model
+                )));
+            }
+            let mut seen = HashSet::new();
+            for name in &rule.providers {
+                if !known.contains(name.as_str()) {
+                    return Err(ConfigError::Invalid(format!(
+                        "{at} (`{}`) names unknown provider `{name}`",
+                        rule.model
+                    )));
+                }
+                if !seen.insert(name.as_str()) {
+                    return Err(ConfigError::Invalid(format!(
+                        "{at} (`{}`) lists provider `{name}` twice",
+                        rule.model
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     fn validate_metering(&self) -> Result<(), ConfigError> {
@@ -543,7 +645,7 @@ mod tests {
         let cfg = parse_str(VALID).unwrap();
         assert_eq!(cfg.listen, "127.0.0.1:8080");
         assert_eq!(cfg.clients[0].api_key, "gw-secret");
-        assert_eq!(cfg.providers[0].api_key, "sk-upstream");
+        assert_eq!(cfg.providers[0].api_key.as_deref(), Some("sk-upstream"));
         assert_eq!(cfg.providers[0].timeout, Duration::from_secs(60));
     }
 
@@ -561,7 +663,7 @@ mod tests {
 
     #[test]
     fn rejects_unknown_fields_and_sections() {
-        let with_unknown_section = format!("{VALID}\n[routing]\nrules = []\n");
+        let with_unknown_section = format!("{VALID}\n[bogus]\nrules = []\n");
         assert!(matches!(
             parse_str(&with_unknown_section),
             Err(ConfigError::Parse { .. })
@@ -575,7 +677,7 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_provider_kind() {
-        let text = VALID.replace("kind = \"openai\"", "kind = \"anthropic\"");
+        let text = VALID.replace("kind = \"openai\"", "kind = \"gemini\"");
         assert!(matches!(parse_str(&text), Err(ConfigError::Parse { .. })));
     }
 
@@ -790,6 +892,125 @@ mod tests {
     fn rejects_unknown_redaction_fields() {
         let text = format!("{VALID}\n[redaction]\nbogus = 1\n");
         assert!(matches!(parse_str(&text), Err(ConfigError::Parse { .. })));
+    }
+
+    const THREE_PROVIDERS: &str = r#"
+        [[providers]]
+        name = "anthropic"
+        kind = "anthropic"
+        base_url = "https://api.anthropic.com"
+        api_key_env = "ANTHROPIC_API_KEY"
+        models = ["claude-*"]
+
+        [[providers]]
+        name = "ollama"
+        kind = "ollama"
+        base_url = "http://localhost:11434"
+        models = ["llama*"]
+    "#;
+
+    fn env_all(var: &str) -> Option<String> {
+        match var {
+            "ANTHROPIC_API_KEY" => Some("sk-ant".into()),
+            other => env(other),
+        }
+    }
+
+    #[test]
+    fn parses_anthropic_and_ollama_providers() {
+        let cfg = parse(&format!("{VALID}{THREE_PROVIDERS}"), "t", &env_all).unwrap();
+        assert_eq!(cfg.providers.len(), 3);
+        assert_eq!(cfg.providers[1].kind, ProviderKind::Anthropic);
+        assert_eq!(cfg.providers[1].api_key.as_deref(), Some("sk-ant"));
+        // Ollama needs no key.
+        assert_eq!(cfg.providers[2].kind, ProviderKind::Ollama);
+        assert_eq!(cfg.providers[2].api_key, None);
+        assert!(cfg.routing_rules.is_empty());
+    }
+
+    #[test]
+    fn api_key_is_required_except_for_ollama() {
+        let text = format!(
+            "{VALID}{}",
+            THREE_PROVIDERS.replace("api_key_env = \"ANTHROPIC_API_KEY\"\n", "")
+        );
+        match parse(&text, "t", &env_all) {
+            Err(ConfigError::Invalid(msg)) => {
+                assert!(
+                    msg.contains("anthropic") && msg.contains("api_key_env"),
+                    "{msg}"
+                );
+            }
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_ollama_key_is_optional_but_must_resolve_when_given() {
+        let text = format!(
+            "{VALID}{}",
+            THREE_PROVIDERS.replace(
+                "base_url = \"http://localhost:11434\"",
+                "base_url = \"http://localhost:11434\"\napi_key_env = \"OLLAMA_KEY\""
+            )
+        );
+        assert!(matches!(
+            parse(&text, "t", &env_all),
+            Err(ConfigError::MissingEnv { var, .. }) if var == "OLLAMA_KEY"
+        ));
+    }
+
+    #[test]
+    fn parses_routing_rules_in_order() {
+        let text = format!(
+            "{VALID}{THREE_PROVIDERS}\n[routing]\nrules = [\n\
+             {{ model = \"claude-*\", providers = [\"anthropic\"] }},\n\
+             {{ model = \"gpt-*\", providers = [\"openai\", \"ollama\"] }},\n]\n"
+        );
+        let cfg = parse(&text, "t", &env_all).unwrap();
+        assert_eq!(
+            cfg.routing_rules,
+            [
+                ResolvedRoutingRule {
+                    model: "claude-*".into(),
+                    providers: vec!["anthropic".into()]
+                },
+                ResolvedRoutingRule {
+                    model: "gpt-*".into(),
+                    providers: vec!["openai".into(), "ollama".into()]
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn rejects_bad_routing_rules() {
+        for (rule, expected) in [
+            (
+                "{ model = \"gpt-*\", providers = [\"nope\"] }",
+                "unknown provider `nope`",
+            ),
+            ("{ model = \"gpt-*\", providers = [] }", "must not be empty"),
+            (
+                "{ model = \" \", providers = [\"openai\"] }",
+                "`model` must not be empty",
+            ),
+            (
+                "{ model = \"gpt-*\", providers = [\"openai\", \"openai\"] }",
+                "twice",
+            ),
+        ] {
+            let text = format!("{VALID}\n[routing]\nrules = [{rule}]\n");
+            match parse_str(&text) {
+                Err(ConfigError::Invalid(msg)) => assert!(msg.contains(expected), "{msg}"),
+                other => panic!("expected Invalid for {rule}, got {other:?}"),
+            }
+        }
+        let unknown_field = format!("{VALID}\n[routing]\nrules = []\nextra = 1\n");
+        assert!(matches!(
+            parse_str(&unknown_field),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 
     #[test]

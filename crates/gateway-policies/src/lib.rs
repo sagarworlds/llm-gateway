@@ -16,5 +16,5 @@ pub use cache_key::Sha256KeyStrategy;
 pub use pricing::{ConfigPricingTable, PriceEntry};
 pub use rate_limit::{ClientLimit, GovernorRateLimiter};
 pub use redact::{CustomPattern, RedactorError, RegexRedactor, BUILTIN_PATTERNS};
-pub use routing::FirstMatchRouting;
+pub use routing::{FirstMatchRouting, RoutingRule, RuleRouting};
 pub use usage_sqlite::SqliteUsageStore;

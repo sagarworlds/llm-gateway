@@ -6,6 +6,7 @@
 
 pub mod caching;
 pub mod error;
+pub mod fallback;
 pub mod glob;
 pub mod metering;
 pub mod pipeline;

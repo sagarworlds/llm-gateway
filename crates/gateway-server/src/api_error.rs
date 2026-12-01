@@ -62,6 +62,7 @@ pub fn error_parts(err: &GatewayError) -> ErrorParts {
             upstream_message(errors),
             None,
         ),
+        GatewayError::ProviderRejected(err) => rejection_parts(err),
         GatewayError::Internal(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -74,6 +75,35 @@ pub fn error_parts(err: &GatewayError) -> ErrorParts {
         error_type,
         message,
         retry_after_secs,
+    }
+}
+
+/// Passes a provider's refusal through, keeping the client's own mistakes
+/// distinct from the gateway's.
+///
+/// * 400 / 422: the client's request is invalid -> 400, with the provider's message.
+/// * 404: the provider does not know the model -> 404 `model_not_found`.
+/// * Anything else (notably 401/403, which mean the *gateway's* credentials
+///   were refused, not the client's) -> 502, so clients are not told their own
+///   key is wrong.
+fn rejection_parts(
+    err: &gateway_core::ProviderError,
+) -> (StatusCode, &'static str, String, Option<u64>) {
+    let message = format!("{}: {}", err.provider, err.message);
+    match err.status {
+        Some(400 | 422) => (
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            message,
+            None,
+        ),
+        Some(404) => (StatusCode::NOT_FOUND, "model_not_found", message, None),
+        _ => (
+            StatusCode::BAD_GATEWAY,
+            "upstream_error",
+            err.to_string(),
+            None,
+        ),
     }
 }
 
@@ -148,6 +178,35 @@ mod tests {
             let parts = error_parts(&err);
             assert_eq!(parts.status.as_u16(), status, "{err:?}");
             assert_eq!(parts.error_type, error_type, "{err:?}");
+        }
+    }
+
+    #[test]
+    fn provider_rejections_are_passed_through_by_status() {
+        let rejected = |status: Option<u16>| {
+            error_parts(&GatewayError::ProviderRejected(ProviderError {
+                provider: "openai".into(),
+                status,
+                message: "temperature too high".into(),
+                retryable: false,
+            }))
+        };
+        for status in [400, 422] {
+            let parts = rejected(Some(status));
+            assert_eq!(parts.status.as_u16(), 400);
+            assert_eq!(parts.error_type, "invalid_request_error");
+            assert_eq!(parts.message, "openai: temperature too high");
+        }
+        let missing = rejected(Some(404));
+        assert_eq!(
+            (missing.status.as_u16(), missing.error_type),
+            (404, "model_not_found")
+        );
+        // The gateway's own credentials failing must not read as the client's fault.
+        for status in [Some(401), Some(403), Some(418), None] {
+            let parts = rejected(status);
+            assert_eq!(parts.status.as_u16(), 502, "{status:?}");
+            assert_eq!(parts.error_type, "upstream_error");
         }
     }
 

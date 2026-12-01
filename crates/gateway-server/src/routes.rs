@@ -23,6 +23,9 @@ use crate::sse::{response_to_json, to_sse_events};
 /// header (`hit|miss`) reporting what happened.
 const CACHE_HEADER: HeaderName = HeaderName::from_static("x-gateway-cache");
 
+/// Response header naming the provider that produced the response.
+const PROVIDER_HEADER: HeaderName = HeaderName::from_static("x-gateway-provider");
+
 /// Builds the application router around a fully composed [`Gateway`].
 ///
 /// `/admin/*` routes exist only when `admin` is `Some`.
@@ -70,6 +73,9 @@ async fn chat_completions(
             .keep_alive(KeepAlive::default())
             .into_response(),
     };
+    if let Ok(provider) = HeaderValue::from_str(&reply.provider) {
+        response.headers_mut().insert(PROVIDER_HEADER, provider);
+    }
     if let Some(status) = reply.cache {
         response.headers_mut().insert(
             CACHE_HEADER,
