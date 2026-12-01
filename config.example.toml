@@ -18,3 +18,19 @@ base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 models = ["gpt-*"]          # glob patterns of model names this provider serves
 timeout_secs = 60           # optional, default 60
+
+# --- Usage metering (Phase 2) ------------------------------------------------
+# Omit [usage] to disable metering and the /admin endpoints entirely.
+[usage]
+sqlite_path = "gateway.db"
+
+# Key for GET /admin/usage. Must differ from every client key, because the
+# report covers all clients.
+[admin]
+api_key_env = "GW_ADMIN_KEY"
+
+# USD per 1M tokens, keyed "provider/model" (`*` wildcards allowed; the most
+# specific match wins). Fill in current provider prices; models with no match
+# are recorded at cost 0 and a warning is logged.
+[pricing]
+"openai/gpt-4o-mini" = { input = 0.0, output = 0.0 }

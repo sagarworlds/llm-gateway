@@ -1,0 +1,314 @@
+//! Usage metering: prices and records token usage without ever failing the
+//! user's request.
+
+use std::sync::Arc;
+use std::time::Instant;
+
+use futures::StreamExt;
+use serde_json::{json, Value};
+
+use crate::pipeline::RequestContext;
+use crate::traits::{PricingTable, UsageSink};
+use crate::types::{ChatRequest, ChatStream, Usage, UsageRecord};
+
+/// Prices usage and hands it to a [`UsageSink`].
+pub struct UsageMeter {
+    pricing: Arc<dyn PricingTable>,
+    sink: Arc<dyn UsageSink>,
+}
+
+impl UsageMeter {
+    /// Creates a meter from its pricing table and sink.
+    pub fn new(pricing: Arc<dyn PricingTable>, sink: Arc<dyn UsageSink>) -> Self {
+        Self { pricing, sink }
+    }
+
+    /// Records one request's usage.
+    ///
+    /// A failing sink is logged at `warn` and otherwise ignored: losing a
+    /// usage row is preferable to failing a response the user already paid
+    /// the provider for (documented decision, spec §6).
+    pub async fn record(
+        &self,
+        ctx: &RequestContext,
+        provider: &str,
+        model: &str,
+        usage: Usage,
+        started: Instant,
+    ) {
+        let record = UsageRecord {
+            client: ctx.client.clone(),
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            cost_usd: self.pricing.cost_usd(provider, model, &usage),
+            usage,
+            cache_hit: false,
+            latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            at: chrono::Utc::now(),
+        };
+        if let Err(err) = self.sink.record(record).await {
+            tracing::warn!(
+                request_id = %ctx.request_id,
+                client = %ctx.client.0,
+                provider,
+                model,
+                error = %err,
+                "failed to record usage"
+            );
+        }
+    }
+
+    /// Wraps a provider stream so its final usage is recorded when it ends.
+    ///
+    /// If the client did not ask for usage (`client_wants_usage == false`)
+    /// the gateway requested it on its own, so it is stripped from what the
+    /// client sees: a usage-only chunk has an empty `choices` array, which
+    /// naive clients index into. Usage is recorded only on clean completion;
+    /// a client that disconnects early drops the stream before the usage
+    /// chunk arrives, and nothing is recorded.
+    pub fn wrap_stream(
+        self: Arc<Self>,
+        stream: ChatStream,
+        call: StreamCall,
+        client_wants_usage: bool,
+    ) -> ChatStream {
+        let state = MeterState {
+            inner: stream,
+            meter: self,
+            call,
+            client_wants_usage,
+            usage: None,
+        };
+        Box::pin(futures::stream::unfold(state, next_metered).fuse())
+    }
+}
+
+/// Identifies a streaming call for its usage record.
+pub struct StreamCall {
+    pub ctx: RequestContext,
+    pub provider: String,
+    pub model: String,
+    pub started: Instant,
+}
+
+struct MeterState {
+    inner: ChatStream,
+    meter: Arc<UsageMeter>,
+    call: StreamCall,
+    client_wants_usage: bool,
+    usage: Option<Usage>,
+}
+
+async fn next_metered(
+    mut st: MeterState,
+) -> Option<(
+    Result<crate::types::ChatChunk, crate::error::ProviderError>,
+    MeterState,
+)> {
+    loop {
+        match st.inner.next().await {
+            Some(Ok(mut chunk)) => {
+                if let Some(usage) = chunk.usage {
+                    st.usage = Some(usage);
+                    if !st.client_wants_usage {
+                        chunk.usage = None;
+                        let carries_delta = chunk.role.is_some()
+                            || chunk.content.is_some()
+                            || chunk.finish_reason.is_some();
+                        if !carries_delta {
+                            continue;
+                        }
+                    }
+                }
+                return Some((Ok(chunk), st));
+            }
+            Some(Err(err)) => return Some((Err(err), st)),
+            None => {
+                if let Some(usage) = st.usage.take() {
+                    let call = &st.call;
+                    st.meter
+                        .record(&call.ctx, &call.provider, &call.model, usage, call.started)
+                        .await;
+                }
+                return None;
+            }
+        }
+    }
+}
+
+/// Returns a copy of `req` that asks the upstream for stream usage, and
+/// whether the client had already asked for it itself.
+///
+/// Any other `stream_options` the client set are preserved.
+pub fn request_stream_usage(req: &ChatRequest) -> (ChatRequest, bool) {
+    let mut req = req.clone();
+    let options = req
+        .extra
+        .entry("stream_options")
+        .or_insert_with(|| json!({}));
+    if !options.is_object() {
+        // A malformed value would be rejected upstream; replace it.
+        *options = json!({});
+    }
+    let wanted = options["include_usage"] == Value::Bool(true);
+    options["include_usage"] = Value::Bool(true);
+    (req, wanted)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::error::{ProviderError, UsageError};
+    use crate::types::{ChatChunk, ClientId, Message, Role};
+
+    struct FlatPrice;
+    impl PricingTable for FlatPrice {
+        fn cost_usd(&self, _: &str, _: &str, u: &Usage) -> f64 {
+            f64::from(u.prompt_tokens + u.completion_tokens)
+        }
+    }
+
+    #[derive(Default)]
+    struct MemorySink {
+        records: Mutex<Vec<UsageRecord>>,
+        fail: bool,
+    }
+    #[async_trait]
+    impl UsageSink for MemorySink {
+        async fn record(&self, rec: UsageRecord) -> Result<(), UsageError> {
+            if self.fail {
+                return Err(UsageError::Storage("disk full".into()));
+            }
+            self.records.lock().unwrap().push(rec);
+            Ok(())
+        }
+    }
+
+    fn ctx() -> RequestContext {
+        RequestContext {
+            request_id: "r".into(),
+            client: ClientId("c".into()),
+        }
+    }
+
+    fn call() -> StreamCall {
+        StreamCall {
+            ctx: ctx(),
+            provider: "p".into(),
+            model: "m".into(),
+            started: Instant::now(),
+        }
+    }
+
+    fn usage() -> Usage {
+        Usage {
+            prompt_tokens: 5,
+            completion_tokens: 2,
+        }
+    }
+
+    fn chunks() -> ChatStream {
+        let items: Vec<Result<ChatChunk, ProviderError>> = vec![
+            Ok(ChatChunk {
+                content: Some("hi".into()),
+                ..Default::default()
+            }),
+            Ok(ChatChunk {
+                usage: Some(usage()),
+                ..Default::default()
+            }),
+        ];
+        Box::pin(futures::stream::iter(items))
+    }
+
+    #[tokio::test]
+    async fn record_prices_and_stores() {
+        let sink = Arc::new(MemorySink::default());
+        let meter = UsageMeter::new(Arc::new(FlatPrice), sink.clone());
+        meter
+            .record(&ctx(), "p", "m", usage(), Instant::now())
+            .await;
+        let records = sink.records.lock().unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].cost_usd, 7.0);
+        assert!(!records[0].cache_hit);
+    }
+
+    #[tokio::test]
+    async fn sink_failure_is_swallowed() {
+        let sink = Arc::new(MemorySink {
+            fail: true,
+            ..Default::default()
+        });
+        let meter = UsageMeter::new(Arc::new(FlatPrice), sink);
+        // Must not panic or return an error.
+        meter
+            .record(&ctx(), "p", "m", usage(), Instant::now())
+            .await;
+    }
+
+    #[tokio::test]
+    async fn stream_usage_is_recorded_and_hidden_when_not_requested() {
+        let sink = Arc::new(MemorySink::default());
+        let meter = Arc::new(UsageMeter::new(Arc::new(FlatPrice), sink.clone()));
+        let out: Vec<_> = meter.wrap_stream(chunks(), call(), false).collect().await;
+        assert_eq!(out.len(), 1, "usage-only chunk must be dropped");
+        assert_eq!(sink.records.lock().unwrap()[0].usage, usage());
+    }
+
+    #[tokio::test]
+    async fn stream_usage_is_forwarded_when_requested() {
+        let sink = Arc::new(MemorySink::default());
+        let meter = Arc::new(UsageMeter::new(Arc::new(FlatPrice), sink.clone()));
+        let out: Vec<_> = meter.wrap_stream(chunks(), call(), true).collect().await;
+        assert_eq!(out.len(), 2);
+        assert_eq!(sink.records.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn stream_without_usage_records_nothing() {
+        let sink = Arc::new(MemorySink::default());
+        let meter = Arc::new(UsageMeter::new(Arc::new(FlatPrice), sink.clone()));
+        let items: Vec<Result<ChatChunk, ProviderError>> = vec![Ok(ChatChunk::default())];
+        let stream: ChatStream = Box::pin(futures::stream::iter(items));
+        let _: Vec<_> = meter.wrap_stream(stream, call(), false).collect().await;
+        assert!(sink.records.lock().unwrap().is_empty());
+    }
+
+    fn request(extra: Value) -> ChatRequest {
+        ChatRequest {
+            model: "m".into(),
+            messages: vec![Message {
+                role: Role::User,
+                content: "x".into(),
+            }],
+            temperature: None,
+            max_tokens: None,
+            stream: true,
+            extra: extra.as_object().cloned().unwrap_or_default(),
+        }
+    }
+
+    #[test]
+    fn injects_include_usage_and_keeps_other_options() {
+        let (req, wanted) = request_stream_usage(&request(json!({})));
+        assert!(!wanted);
+        assert_eq!(req.extra["stream_options"]["include_usage"], true);
+
+        let (req, wanted) = request_stream_usage(&request(
+            json!({"stream_options": {"include_usage": true, "x": 1}}),
+        ));
+        assert!(wanted);
+        assert_eq!(req.extra["stream_options"]["x"], 1);
+
+        let (req, wanted) = request_stream_usage(&request(
+            json!({"stream_options": {"include_usage": false}}),
+        ));
+        assert!(!wanted);
+        assert_eq!(req.extra["stream_options"]["include_usage"], true);
+    }
+}

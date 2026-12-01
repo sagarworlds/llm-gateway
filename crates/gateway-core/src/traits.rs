@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
-use crate::error::{AuthError, ProviderError};
-use crate::types::{ChatRequest, ChatResponse, ChatStream, ClientId};
+use crate::error::{AuthError, ProviderError, UsageError};
+use crate::types::{
+    ChatRequest, ChatResponse, ChatStream, ClientId, Usage, UsageQuery, UsageRecord, UsageTotals,
+};
 
 /// An upstream LLM backend.
 #[async_trait]
@@ -44,4 +46,31 @@ pub trait Authenticator: Send + Sync {
     /// # Errors
     /// Returns [`AuthError::InvalidKey`] if the token is absent or unknown.
     fn authenticate(&self, bearer_token: Option<&str>) -> Result<ClientId, AuthError>;
+}
+
+/// Converts token usage into a dollar cost.
+pub trait PricingTable: Send + Sync {
+    /// Cost in USD of `usage` on `provider`/`model`; 0.0 if the model is unpriced.
+    fn cost_usd(&self, provider: &str, model: &str, usage: &Usage) -> f64;
+}
+
+/// Persists usage records (write side).
+#[async_trait]
+pub trait UsageSink: Send + Sync {
+    /// Stores one record.
+    ///
+    /// # Errors
+    /// Returns [`UsageError`] if the record could not be stored.
+    async fn record(&self, rec: UsageRecord) -> Result<(), UsageError>;
+}
+
+/// Reports aggregated usage (read side). Split from [`UsageSink`] so a sink
+/// that only writes (e.g. a log shipper) need not implement reporting.
+#[async_trait]
+pub trait UsageReader: Send + Sync {
+    /// Totals grouped by client, provider and model, ordered by that key.
+    ///
+    /// # Errors
+    /// Returns [`UsageError`] if the store cannot be queried.
+    async fn totals(&self, query: &UsageQuery) -> Result<Vec<UsageTotals>, UsageError>;
 }

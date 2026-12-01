@@ -28,6 +28,16 @@ pub enum AuthError {
     InvalidKey,
 }
 
+/// Failure to store or read usage data.
+///
+/// Storage failures never fail a user's request (they are logged at `warn`);
+/// read failures surface as [`GatewayError::Internal`].
+#[derive(Debug, Clone, Error)]
+pub enum UsageError {
+    #[error("usage storage failure: {0}")]
+    Storage(String),
+}
+
 /// Top-level error returned by the gateway pipeline.
 #[derive(Debug, Clone, Error)]
 pub enum GatewayError {
@@ -48,6 +58,12 @@ pub enum GatewayError {
 impl From<AuthError> for GatewayError {
     fn from(_: AuthError) -> Self {
         GatewayError::Unauthorized
+    }
+}
+
+impl From<UsageError> for GatewayError {
+    fn from(err: UsageError) -> Self {
+        GatewayError::Internal(err.to_string())
     }
 }
 

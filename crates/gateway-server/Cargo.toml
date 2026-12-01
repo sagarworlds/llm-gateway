@@ -22,6 +22,7 @@ gateway-core = { path = "../gateway-core" }
 gateway-policies = { path = "../gateway-policies" }
 gateway-providers = { path = "../gateway-providers" }
 axum.workspace = true
+chrono.workspace = true
 futures.workspace = true
 reqwest.workspace = true
 serde.workspace = true

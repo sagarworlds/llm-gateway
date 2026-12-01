@@ -3,7 +3,7 @@
 //! Secrets are never read from the file; it only names the environment
 //! variables that hold them (`api_key_env`).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -40,6 +40,36 @@ pub struct Config {
     pub server: ServerConfig,
     pub clients: Vec<ClientConfig>,
     pub providers: Vec<ProviderConfig>,
+    /// Absent = usage metering (and the admin endpoint) disabled.
+    pub usage: Option<UsageConfig>,
+    /// Credentials for `/admin/*`; requires `[usage]`.
+    pub admin: Option<AdminConfig>,
+    /// `"provider/model"` (globs allowed) → USD per 1M tokens.
+    #[serde(default)]
+    pub pricing: BTreeMap<String, PriceConfig>,
+}
+
+/// `[usage]` section.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UsageConfig {
+    pub sqlite_path: String,
+}
+
+/// `[admin]` section. A separate key from the client keys: usage reports
+/// cover every client, so no client key may read them.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminConfig {
+    pub api_key_env: String,
+}
+
+/// One `[pricing]` entry, USD per 1M tokens.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PriceConfig {
+    pub input: f64,
+    pub output: f64,
 }
 
 /// `[server]` section.
@@ -99,12 +129,25 @@ pub struct ResolvedProvider {
     pub timeout: Duration,
 }
 
+/// A validated price entry.
+#[derive(Debug, PartialEq)]
+pub struct ResolvedPrice {
+    pub pattern: String,
+    pub input_per_million: f64,
+    pub output_per_million: f64,
+}
+
 /// Fully validated configuration, ready to build the gateway from.
 #[derive(Debug)]
 pub struct ResolvedConfig {
     pub listen: String,
     pub clients: Vec<ResolvedClient>,
     pub providers: Vec<ResolvedProvider>,
+    /// SQLite path, when metering is enabled.
+    pub usage_sqlite_path: Option<String>,
+    /// Admin API key, when the admin endpoint is enabled.
+    pub admin_api_key: Option<String>,
+    pub pricing: Vec<ResolvedPrice>,
 }
 
 /// Reads, parses, validates and resolves the config file at `path`.
@@ -178,10 +221,35 @@ impl Config {
             })
             .collect::<Result<Vec<_>, ConfigError>>()?;
 
+        let admin_api_key = self
+            .admin
+            .map(|a| require_env(env, &a.api_key_env, "[admin]"))
+            .transpose()?;
+        if let Some(key) = &admin_api_key {
+            if clients.iter().any(|c| &c.api_key == key) {
+                return Err(ConfigError::Invalid(
+                    "the [admin] API key must differ from every client key".into(),
+                ));
+            }
+        }
+
+        let pricing = self
+            .pricing
+            .into_iter()
+            .map(|(pattern, p)| ResolvedPrice {
+                pattern,
+                input_per_million: p.input,
+                output_per_million: p.output,
+            })
+            .collect();
+
         Ok(ResolvedConfig {
             listen: self.server.listen,
             clients,
             providers,
+            usage_sqlite_path: self.usage.map(|u| u.sqlite_path),
+            admin_api_key,
+            pricing,
         })
     }
 
@@ -230,6 +298,34 @@ impl Config {
             }
             if p.timeout_secs == 0 {
                 return invalid(format!("provider `{}`: timeout_secs must be > 0", p.name));
+            }
+        }
+        self.validate_metering()
+    }
+
+    fn validate_metering(&self) -> Result<(), ConfigError> {
+        let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+
+        if let Some(usage) = &self.usage {
+            if usage.sqlite_path.trim().is_empty() {
+                return invalid("usage.sqlite_path must not be empty".into());
+            }
+        }
+        if self.admin.is_some() && self.usage.is_none() {
+            return invalid("[admin] requires a [usage] section (nothing to report)".into());
+        }
+        for (pattern, price) in &self.pricing {
+            if !pattern.contains('/') {
+                return invalid(format!(
+                    "pricing key `{pattern}` must look like `provider/model`"
+                ));
+            }
+            for (field, value) in [("input", price.input), ("output", price.output)] {
+                if !value.is_finite() || value < 0.0 {
+                    return invalid(format!(
+                        "pricing `{pattern}`: {field} must be a non-negative number"
+                    ));
+                }
             }
         }
         Ok(())
@@ -364,6 +460,76 @@ mod tests {
     fn rejects_clients_sharing_a_key() {
         let text = format!("{VALID}\n[[clients]]\nid = \"other\"\napi_key_env = \"GW_KEY_APP\"\n");
         assert!(invalid_message(&text).contains("same API key"));
+    }
+
+    const METERED: &str = r#"
+        [usage]
+        sqlite_path = "gateway.db"
+
+        [admin]
+        api_key_env = "GW_ADMIN_KEY"
+
+        [pricing]
+        "openai/gpt-4o-mini" = { input = 0.15, output = 0.60 }
+        "ollama/*" = { input = 0.0, output = 0.0 }
+    "#;
+
+    fn env_with_admin(var: &str) -> Option<String> {
+        match var {
+            "GW_ADMIN_KEY" => Some("admin-secret".into()),
+            other => env(other),
+        }
+    }
+
+    #[test]
+    fn parses_usage_admin_and_pricing() {
+        let cfg = parse(&format!("{VALID}{METERED}"), "t", &env_with_admin).unwrap();
+        assert_eq!(cfg.usage_sqlite_path.as_deref(), Some("gateway.db"));
+        assert_eq!(cfg.admin_api_key.as_deref(), Some("admin-secret"));
+        assert_eq!(cfg.pricing.len(), 2);
+        assert!(cfg.pricing.iter().any(|p| p.pattern == "openai/gpt-4o-mini"
+            && p.input_per_million == 0.15
+            && p.output_per_million == 0.60));
+    }
+
+    #[test]
+    fn metering_is_optional() {
+        let cfg = parse_str(VALID).unwrap();
+        assert!(cfg.usage_sqlite_path.is_none());
+        assert!(cfg.admin_api_key.is_none());
+        assert!(cfg.pricing.is_empty());
+    }
+
+    #[test]
+    fn admin_requires_usage() {
+        let text = format!("{VALID}\n[admin]\napi_key_env = \"GW_ADMIN_KEY\"\n");
+        match parse(&text, "t", &env_with_admin) {
+            Err(ConfigError::Invalid(msg)) => assert!(msg.contains("[usage]"), "{msg}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn admin_key_must_differ_from_client_keys() {
+        let text = format!("{VALID}{}", METERED.replace("GW_ADMIN_KEY", "GW_KEY_APP"));
+        match parse(&text, "t", &env_with_admin) {
+            Err(ConfigError::Invalid(msg)) => assert!(msg.contains("differ"), "{msg}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_bad_pricing() {
+        for bad in [
+            "\"gpt-4o\" = { input = 1.0, output = 1.0 }",
+            "\"openai/gpt-4o\" = { input = -1.0, output = 1.0 }",
+        ] {
+            let text = format!("{VALID}\n[pricing]\n{bad}\n");
+            assert!(
+                matches!(parse_str(&text), Err(ConfigError::Invalid(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

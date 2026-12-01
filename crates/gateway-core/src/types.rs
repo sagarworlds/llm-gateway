@@ -56,6 +56,42 @@ pub struct Usage {
     pub completion_tokens: u32,
 }
 
+/// One metered request, as written to the usage store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageRecord {
+    pub client: ClientId,
+    pub provider: String,
+    pub model: String,
+    pub usage: Usage,
+    pub cost_usd: f64,
+    pub cache_hit: bool,
+    pub latency_ms: u64,
+    pub at: chrono::DateTime<chrono::Utc>,
+}
+
+/// Filter for usage reports; `None` means unfiltered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageQuery {
+    pub client: Option<String>,
+    /// Inclusive lower bound.
+    pub from: Option<chrono::DateTime<chrono::Utc>>,
+    /// Exclusive upper bound.
+    pub to: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+/// Aggregated usage for one client/provider/model combination.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageTotals {
+    pub client: String,
+    pub provider: String,
+    pub model: String,
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub cost_usd: f64,
+    pub cache_hits: u64,
+}
+
 /// A complete (non-streaming) chat response.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChatResponse {

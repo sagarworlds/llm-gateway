@@ -6,3 +6,10 @@ license.workspace = true
 
 [dependencies]
 gateway-core = { path = "../gateway-core" }
+async-trait.workspace = true
+chrono.workspace = true
+sqlx.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

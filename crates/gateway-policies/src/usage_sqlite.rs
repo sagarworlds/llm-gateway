@@ -1,0 +1,227 @@
+//! SQLite-backed usage storage and reporting.
+
+use std::path::Path;
+use std::str::FromStr;
+
+use async_trait::async_trait;
+use gateway_core::{UsageError, UsageQuery, UsageReader, UsageRecord, UsageSink, UsageTotals};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{Row, SqlitePool};
+
+/// Stores [`UsageRecord`]s in SQLite and aggregates them for reports.
+///
+/// Implements both [`UsageSink`] and [`UsageReader`].
+pub struct SqliteUsageStore {
+    pool: SqlitePool,
+}
+
+fn storage(err: impl std::fmt::Display) -> UsageError {
+    UsageError::Storage(err.to_string())
+}
+
+impl SqliteUsageStore {
+    /// Opens (creating if needed) the database at `path` and applies migrations.
+    ///
+    /// # Errors
+    /// Returns [`UsageError`] if the file cannot be opened or migrated.
+    pub async fn connect(path: &Path) -> Result<Self, UsageError> {
+        let options = SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+            // WAL lets reports read while requests are writing.
+            .journal_mode(SqliteJournalMode::Wal);
+        let pool = SqlitePoolOptions::new()
+            .max_connections(5)
+            .connect_with(options)
+            .await
+            .map_err(storage)?;
+        Self::migrated(pool).await
+    }
+
+    /// Opens a private in-memory database (for tests).
+    ///
+    /// # Errors
+    /// Returns [`UsageError`] if the database cannot be created or migrated.
+    pub async fn in_memory() -> Result<Self, UsageError> {
+        let options = SqliteConnectOptions::from_str("sqlite::memory:").map_err(storage)?;
+        // Each in-memory connection is its own database, so share exactly one.
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .map_err(storage)?;
+        Self::migrated(pool).await
+    }
+
+    async fn migrated(pool: SqlitePool) -> Result<Self, UsageError> {
+        sqlx::migrate!("./migrations")
+            .run(&pool)
+            .await
+            .map_err(storage)?;
+        Ok(Self { pool })
+    }
+}
+
+#[async_trait]
+impl UsageSink for SqliteUsageStore {
+    async fn record(&self, rec: UsageRecord) -> Result<(), UsageError> {
+        sqlx::query(
+            "INSERT INTO usage_records \
+             (client, provider, model, prompt_tokens, completion_tokens, \
+              cost_usd, cache_hit, latency_ms, at_ms) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .bind(&rec.client.0)
+        .bind(&rec.provider)
+        .bind(&rec.model)
+        .bind(i64::from(rec.usage.prompt_tokens))
+        .bind(i64::from(rec.usage.completion_tokens))
+        .bind(rec.cost_usd)
+        .bind(rec.cache_hit)
+        // Saturate rather than wrap: a >292M-year latency is nonsense either way.
+        .bind(i64::try_from(rec.latency_ms).unwrap_or(i64::MAX))
+        .bind(rec.at.timestamp_millis())
+        .execute(&self.pool)
+        .await
+        .map_err(storage)?;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl UsageReader for SqliteUsageStore {
+    async fn totals(&self, query: &UsageQuery) -> Result<Vec<UsageTotals>, UsageError> {
+        // `?N IS NULL OR ...` makes each filter optional with one fixed statement.
+        let rows = sqlx::query(
+            "SELECT client, provider, model, \
+                    COUNT(*) AS requests, \
+                    SUM(prompt_tokens) AS prompt_tokens, \
+                    SUM(completion_tokens) AS completion_tokens, \
+                    SUM(cost_usd) AS cost_usd, \
+                    SUM(cache_hit) AS cache_hits \
+             FROM usage_records \
+             WHERE (?1 IS NULL OR client = ?1) \
+               AND (?2 IS NULL OR at_ms >= ?2) \
+               AND (?3 IS NULL OR at_ms < ?3) \
+             GROUP BY client, provider, model \
+             ORDER BY client, provider, model",
+        )
+        .bind(query.client.as_deref())
+        .bind(query.from.map(|t| t.timestamp_millis()))
+        .bind(query.to.map(|t| t.timestamp_millis()))
+        .fetch_all(&self.pool)
+        .await
+        .map_err(storage)?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(UsageTotals {
+                    client: row.try_get("client").map_err(storage)?,
+                    provider: row.try_get("provider").map_err(storage)?,
+                    model: row.try_get("model").map_err(storage)?,
+                    requests: count(row, "requests")?,
+                    prompt_tokens: count(row, "prompt_tokens")?,
+                    completion_tokens: count(row, "completion_tokens")?,
+                    cost_usd: row.try_get("cost_usd").map_err(storage)?,
+                    cache_hits: count(row, "cache_hits")?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// Reads a non-negative integer aggregate column as `u64`.
+fn count(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<u64, UsageError> {
+    let value: i64 = row.try_get(column).map_err(storage)?;
+    u64::try_from(value).map_err(|_| storage(format!("negative {column} total")))
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{DateTime, TimeZone, Utc};
+    use gateway_core::{ClientId, Usage};
+
+    use super::*;
+
+    fn at(secs: i64) -> DateTime<Utc> {
+        Utc.timestamp_opt(secs, 0).unwrap()
+    }
+
+    fn record(client: &str, model: &str, prompt: u32, completion: u32, secs: i64) -> UsageRecord {
+        UsageRecord {
+            client: ClientId(client.into()),
+            provider: "openai".into(),
+            model: model.into(),
+            usage: Usage {
+                prompt_tokens: prompt,
+                completion_tokens: completion,
+            },
+            cost_usd: 0.5,
+            cache_hit: false,
+            latency_ms: 10,
+            at: at(secs),
+        }
+    }
+
+    async fn store_with_data() -> SqliteUsageStore {
+        let store = SqliteUsageStore::in_memory().await.unwrap();
+        for rec in [
+            record("a", "m1", 10, 1, 100),
+            record("a", "m1", 20, 2, 200),
+            record("a", "m2", 5, 5, 300),
+            record("b", "m1", 7, 7, 400),
+        ] {
+            store.record(rec).await.unwrap();
+        }
+        store
+    }
+
+    #[tokio::test]
+    async fn groups_by_client_provider_and_model() {
+        let totals = store_with_data()
+            .await
+            .totals(&UsageQuery::default())
+            .await
+            .unwrap();
+        assert_eq!(totals.len(), 3);
+        let a_m1 = &totals[0];
+        assert_eq!((a_m1.client.as_str(), a_m1.model.as_str()), ("a", "m1"));
+        assert_eq!(a_m1.requests, 2);
+        assert_eq!(a_m1.prompt_tokens, 30);
+        assert_eq!(a_m1.completion_tokens, 3);
+        assert!((a_m1.cost_usd - 1.0).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn filters_by_client() {
+        let query = UsageQuery {
+            client: Some("b".into()),
+            ..Default::default()
+        };
+        let totals = store_with_data().await.totals(&query).await.unwrap();
+        assert_eq!(totals.len(), 1);
+        assert_eq!(totals[0].client, "b");
+    }
+
+    #[tokio::test]
+    async fn time_range_is_from_inclusive_to_exclusive() {
+        let query = UsageQuery {
+            from: Some(at(200)),
+            to: Some(at(400)),
+            ..Default::default()
+        };
+        let totals = store_with_data().await.totals(&query).await.unwrap();
+        let tokens: u64 = totals.iter().map(|t| t.prompt_tokens).sum();
+        assert_eq!(tokens, 25); // records at 200 and 300; 400 is excluded
+    }
+
+    #[tokio::test]
+    async fn empty_store_has_no_totals() {
+        let store = SqliteUsageStore::in_memory().await.unwrap();
+        assert!(store
+            .totals(&UsageQuery::default())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+}

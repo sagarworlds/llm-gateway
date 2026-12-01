@@ -13,15 +13,22 @@ use axum::{Json, Router};
 use gateway_core::{ChatRequest, Gateway, GatewayError, GatewayOutput};
 use serde_json::json;
 
+use crate::admin::AdminState;
 use crate::api_error::ApiError;
 use crate::sse::{response_to_json, to_sse_events};
 
 /// Builds the application router around a fully composed [`Gateway`].
-pub fn router(gateway: Arc<Gateway>) -> Router {
-    Router::new()
+///
+/// `/admin/*` routes exist only when `admin` is `Some`.
+pub fn router(gateway: Arc<Gateway>, admin: Option<AdminState>) -> Router {
+    let mut app = Router::new()
         .route("/health", get(health))
         .route("/v1/chat/completions", post(chat_completions))
-        .with_state(gateway)
+        .with_state(gateway);
+    if let Some(admin) = admin {
+        app = app.merge(crate::admin::routes(admin));
+    }
+    app
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -57,7 +64,7 @@ async fn chat_completions(
 }
 
 /// Extracts the token from an `Authorization: Bearer <token>` header.
-fn bearer_token(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<&str> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let (scheme, token) = value.split_once(' ')?;
     // The scheme is case-insensitive (RFC 7235).

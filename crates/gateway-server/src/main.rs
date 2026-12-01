@@ -1,14 +1,17 @@
 //! Composition root: the only place concrete pipeline stages are constructed.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gateway_core::{ClientId, Gateway, LlmProvider};
-use gateway_policies::{FirstMatchRouting, StaticKeyAuthenticator};
+use gateway_core::{ClientId, Gateway, LlmProvider, UsageMeter, UsageReader};
+use gateway_policies::{
+    ConfigPricingTable, FirstMatchRouting, PriceEntry, SqliteUsageStore, StaticKeyAuthenticator,
+};
 use gateway_providers::{OpenAiProvider, OpenAiSettings};
 use gateway_server::config::{self, ProviderKind, ResolvedConfig};
+use gateway_server::AdminState;
 use tracing_subscriber::EnvFilter;
 
 /// Connect timeout for upstream connections; per-call timeouts are per provider.
@@ -34,8 +37,8 @@ async fn run() -> Result<(), String> {
     let path = config_path();
     let config = config::load(&path, &|var| std::env::var(var).ok()).map_err(|e| e.to_string())?;
 
-    let gateway = build_gateway(&config)?;
-    let app = gateway_server::router(Arc::new(gateway));
+    let (gateway, admin) = build_gateway(&config).await?;
+    let app = gateway_server::router(Arc::new(gateway), admin);
 
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
@@ -56,8 +59,9 @@ fn config_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("config.toml"))
 }
 
-/// Wires config into concrete stages.
-fn build_gateway(config: &ResolvedConfig) -> Result<Gateway, String> {
+/// Wires config into concrete stages. Returns the admin API state too when
+/// the admin endpoint is configured.
+async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<AdminState>), String> {
     let http = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
@@ -86,8 +90,41 @@ fn build_gateway(config: &ResolvedConfig) -> Result<Gateway, String> {
         .map(|c| (c.api_key.clone(), ClientId(c.id.clone())))
         .collect();
 
-    Ok(Gateway::new(
+    let mut gateway = Gateway::new(
         Arc::new(StaticKeyAuthenticator::new(keys)),
         Arc::new(FirstMatchRouting::new(providers)),
-    ))
+    );
+
+    let mut admin = None;
+    if let Some(db_path) = &config.usage_sqlite_path {
+        let store = Arc::new(
+            SqliteUsageStore::connect(Path::new(db_path))
+                .await
+                .map_err(|e| format!("cannot open usage database `{db_path}`: {e}"))?,
+        );
+        let pricing = ConfigPricingTable::new(
+            config
+                .pricing
+                .iter()
+                .map(|p| PriceEntry {
+                    pattern: p.pattern.clone(),
+                    input_per_million: p.input_per_million,
+                    output_per_million: p.output_per_million,
+                })
+                .collect(),
+        );
+        gateway =
+            gateway.with_usage_meter(Arc::new(UsageMeter::new(Arc::new(pricing), store.clone())));
+
+        if let Some(admin_key) = &config.admin_api_key {
+            admin = Some(AdminState {
+                auth: Arc::new(StaticKeyAuthenticator::new(vec![(
+                    admin_key.clone(),
+                    ClientId("admin".into()),
+                )])),
+                usage: store as Arc<dyn UsageReader>,
+            });
+        }
+    }
+    Ok((gateway, admin))
 }
