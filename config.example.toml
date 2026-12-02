@@ -75,7 +75,7 @@ api_key_env = "GW_ADMIN_KEY"
 [cache]
 enabled = true
 max_entries = 10_000
-ttl_secs = 3600
+ttl_secs = 3600             # 1 .. 315360000 (10 years)
 only_deterministic = true   # cache only when temperature == 0 or header X-Gateway-Cache: on
 
 # --- PII redaction ------------------------------------------------------------

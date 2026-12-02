@@ -187,7 +187,7 @@ commented starting point is in [`config.example.toml`](config.example.toml).
 | `models` | required | Globs of model names this provider serves, e.g. `["gpt-*"]`. |
 | `timeout_secs` | `60` | Bounds one provider call (and the wait for stream headers). |
 
-`[cache]`: `enabled` (`true`), `max_entries` (`10000`), `ttl_secs` (`3600`),
+`[cache]`: `enabled` (`true`), `max_entries` (`10000`), `ttl_secs` (`3600`, at most 10 years = `315360000`),
 `only_deterministic` (`true`). `[redaction]`: `enabled` (`true`), `patterns`
 (all built-ins), `custom`. `[usage]`: `sqlite_path`. `[admin]`: `api_key_env`.
 Details are in the feature sections below.
