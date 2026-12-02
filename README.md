@@ -1,54 +1,105 @@
 # LLM Gateway
 
-A small, self-hosted, OpenAI-compatible proxy for LLM providers. Point an
-OpenAI SDK's `base_url` at the gateway and keep your code unchanged. See
-[`docs/SPEC.md`](docs/SPEC.md) for the full design.
+A small, self-hosted, OpenAI-compatible proxy that sits between your
+applications and LLM providers. Point an OpenAI SDK's `base_url` at the
+gateway and get provider routing and fallback, rate limiting, PII redaction,
+response caching and cost tracking, without changing application code.
+
+Written in Rust. One static binary, one TOML config file, three providers
+(OpenAI, Anthropic, Ollama).
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Implemented](#implemented)
+- [Proposed](#proposed)
+- [Quick start](#quick-start)
+- [Using the gateway](#using-the-gateway)
+- [Configuration](#configuration)
+- [Features](#features)
+  - [Providers, routing and fallback](#providers-routing-and-fallback)
+  - [PII redaction](#pii-redaction)
+  - [Response cache](#response-cache)
+  - [Rate limiting](#rate-limiting)
+  - [Usage metering](#usage-metering)
+- [API reference](#api-reference)
+- [Operations](#operations)
+- [Security notes](#security-notes)
+- [Architecture](#architecture)
+- [Development](#development)
+
+## How it works
+
+Every request to `POST /v1/chat/completions` passes through the same
+pipeline. Each stage is optional and switched on by its config section.
+
+```text
+Client (OpenAI SDK)
+   │  POST /v1/chat/completions   Authorization: Bearer <gateway key>
+   ▼
+ 1. Authenticate       gateway key -> client
+ 2. Rate limit         token bucket per client                 -> 429 when over
+ 3. Redact PII         mask values, keep a per-request restore map
+ 4. Cache lookup       hit -> jump to step 8
+ 5. Route              ordered candidate providers for the model
+ 6. Provider adapter   OpenAI | Anthropic | Ollama; next candidate on a retryable error
+ 7. Cache store        cacheable requests only (masked response)
+ 8. Restore PII        placeholders -> original values
+ 9. Meter usage        tokens x prices -> SQLite
+   ▼
+Client
+```
+
+Clients always speak the OpenAI chat-completions format; the gateway
+translates to and from each provider's native API, streaming included.
 
 ## Implemented
 
 - OpenAI-compatible `POST /v1/chat/completions`, streaming (SSE) and
-  non-streaming, served by OpenAI, Anthropic or Ollama upstreams (requests and
-  responses are translated; clients always see the OpenAI format).
-- Glob routing rules with ordered fallback: when a provider fails with a
-  retryable error the next one is tried, and `X-Gateway-Provider` says who
-  answered.
-- Per-client gateway API keys; upstream keys stay on the server.
-- OpenAI-shaped error responses.
-- `GET /health`.
-- Operations: JSON logs with a request id on every line, `X-Request-Id`
-  header, graceful shutdown, request/stream timeouts, request body size limit
-  and a multi-stage distroless Docker image.
-- Usage metering: tokens, cost and latency per request in SQLite, priced from
-  config, with a `GET /admin/usage` report.
-- Response cache for non-streaming requests (in-process, TTL-bounded), with
-  per-request opt-in/opt-out and an `X-Gateway-Cache: hit|miss` header.
+  non-streaming, served by OpenAI, Anthropic or Ollama upstreams.
+- Glob routing rules with ordered fallback on retryable errors; the
+  `X-Gateway-Provider` response header names the provider that answered.
+- Per-client gateway API keys; upstream keys never leave the server.
 - Per-client rate limiting (token bucket; `429` with `Retry-After`).
-- PII redaction: emails, phone numbers, card numbers, PANs and custom
-  patterns are masked before the upstream call and restored in the response,
-  streamed or not.
+- PII redaction before the upstream call and restoration in the response,
+  streamed or not (emails, phone numbers, card numbers, PANs, custom patterns).
+- Response cache for non-streaming requests, with per-request opt-in/opt-out
+  and an `X-Gateway-Cache: hit|miss` header.
+- Usage metering (tokens, cost, latency) in SQLite, priced from config, with a
+  `GET /admin/usage` report.
+- OpenAI-shaped error responses.
+- Operations: JSON logs with a request id on every line, `X-Request-Id`
+  header, graceful shutdown, request and stream timeouts, request body size
+  limit, `GET /health`, and a multi-stage distroless Docker image.
 
 ## Proposed
 
-- Later ideas: caching streamed responses, translating tool calls between
-  providers, Redis-backed cache and rate limiter, per-client budgets.
+- Caching of streamed responses.
+- Translation of tool calls between providers (today only plain text
+  messages are translated).
+- Redis-backed cache and rate limiter for multi-instance deployments.
+- Per-client budgets with a hard cut-off.
 
 ## Quick start
 
-```bash
-cp config.example.toml config.toml        # edit clients/providers as needed
+Prerequisites: a recent stable Rust toolchain, or Docker.
 
-# Keys live in environment variables named by `api_key_env` in the config.
-export GW_KEY_RESUME_TAILOR="choose-a-long-random-key"   # what clients present
+```bash
+cp config.example.toml config.toml        # edit clients and providers as needed
+
+# Keys are read from the environment variables named by `api_key_env`.
+export GW_KEY_RESUME_TAILOR="choose-a-long-random-key"   # what your client presents
 export OPENAI_API_KEY="sk-..."                            # what the gateway presents upstream
-export ANTHROPIC_API_KEY="sk-ant-..."                      # or delete the anthropic provider from the config
-export GW_ADMIN_KEY="another-long-random-key"             # for /admin/usage (separate from client keys)
+export ANTHROPIC_API_KEY="sk-ant-..."                     # or delete the anthropic provider
+export GW_ADMIN_KEY="another-long-random-key"             # for /admin/usage
 
 cargo run --release -p gateway-server -- config.toml
 ```
 
 The config path is the first argument, else `$GATEWAY_CONFIG`, else
-`./config.toml`. Invalid config prints a clear error and exits non-zero.
-Set `RUST_LOG=debug` for more logging.
+`./config.toml`. An invalid config prints a clear error and exits non-zero.
+
+Check that it is up and send a request:
 
 ```bash
 curl localhost:8080/health
@@ -59,97 +110,95 @@ curl localhost:8080/v1/chat/completions \
   -d '{"model":"gpt-4o-mini","messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Add `"stream": true` for server-sent events. With the OpenAI Python SDK:
+To run in Docker instead, see [Docker](#docker).
+
+## Using the gateway
+
+Use any OpenAI-compatible client and change only the base URL and key.
 
 ```python
 from openai import OpenAI
+
 client = OpenAI(base_url="http://localhost:8080/v1", api_key="<gateway key>")
+
+response = client.chat.completions.create(
+    model="claude-3-5-haiku-latest",   # routed to Anthropic by your config
+    messages=[{"role": "user", "content": "Hello"}],
+)
+print(response.choices[0].message.content)
+
+for chunk in client.chat.completions.create(
+    model="gpt-4o-mini",
+    messages=[{"role": "user", "content": "Hello"}],
+    stream=True,
+):
+    print(chunk.choices[0].delta.content or "", end="")
 ```
 
-## Usage metering
+With `curl`, add `"stream": true` to the body and `-N` to the command to
+receive server-sent events.
 
-With a `[usage]` section, every successful request is recorded (client,
-provider, model, prompt/completion tokens, cost, latency) in SQLite. Prices
-come from `[pricing]` (USD per 1M tokens). For streaming requests the gateway
-asks the upstream for `stream_options.include_usage` and reads the final
-chunk; if your client did not ask for usage, that chunk is not forwarded to
-it. A failure to record usage is logged at `warn` and never fails the request.
+## Configuration
 
-```bash
-curl -H "Authorization: Bearer $GW_ADMIN_KEY" \
-  "localhost:8080/admin/usage?client=resume-tailor&from=2026-01-01&to=2026-02-01"
-```
+The gateway is configured by one TOML file. Unknown keys and sections are
+rejected at startup, so typos fail loudly. Secrets never appear in the file:
+each entry names the environment variable that holds its key. A fully
+commented starting point is in [`config.example.toml`](config.example.toml).
 
-`client`, `from` (inclusive) and `to` (exclusive) are optional; times are
-RFC 3339 or `YYYY-MM-DD` (UTC). The response lists totals per
-client/provider/model.
-
-## Running in production
-
-### Logs
-
-Logs are JSON, one object per line on stdout (`log_format = "text"` gives
-readable lines for development; `RUST_LOG` sets the level, default `info`).
-Every request gets an id, taken from a short, safe `X-Request-Id` request
-header or generated, and returned in the `X-Request-Id` response header. Every
-log line written while handling the request carries it, with the caller's
-client id once known, in the `span` object:
-
-```json
-{"timestamp":"2026-12-02T10:00:00Z","level":"INFO","message":"request completed","method":"POST","path":"/v1/chat/completions","status":200,"latency_ms":412,"target":"gateway_server::middleware","span":{"request_id":"7b0c...","client":"resume-tailor","name":"request"}}
-```
-
-`latency_ms` is the time until the response *starts*; a stream keeps flowing
-after that. `/health` is only logged at `debug` so probes do not fill the log.
-Message text and original (redacted) values are never logged.
-
-### Limits and timeouts
-
-All in `[server]`, all optional:
-
-| Setting | Default | Meaning |
+| Section | Purpose | Required |
 |---|---|---|
-| `max_body_bytes` | 4 MiB | Larger request bodies get `413`. Checked after authentication, so unauthenticated callers get `401` and are never read. |
-| `request_timeout_secs` | 120 | Whole-request limit up to the first response byte (body read, cache, every provider attempt including fallbacks, wait for the first stream chunk). Over it: `504` with `timeout_error`. Keep it above the sum of the `timeout_secs` of the providers in your longest fallback chain. |
-| `stream_idle_timeout_secs` | 60 | A stream that sends nothing for this long is cut off with an error event (and the upstream request is dropped). A healthy stream may run as long as it likes. |
-| `shutdown_timeout_secs` | 30 | See below. |
+| `[server]` | Listen address, limits, timeouts, log format | yes (`listen`) |
+| `[[clients]]` | Applications allowed to call the gateway, with optional rate limit | yes, at least one |
+| `[[providers]]` | Upstream providers and the models they serve | yes, at least one |
+| `[routing]` | Model-to-provider rules with fallback order | no |
+| `[cache]` | Response cache | no (off when absent) |
+| `[redaction]` | PII redaction | no (off when absent) |
+| `[usage]` | SQLite usage metering | no (off when absent) |
+| `[admin]` | Key for `GET /admin/usage`; needs `[usage]` | no |
+| `[pricing]` | USD per 1M tokens, by `provider/model` glob | no |
 
-### Graceful shutdown
+`[server]`
 
-On `SIGTERM` or Ctrl-C the gateway stops accepting connections and lets
-in-flight requests, streams included, finish. After `shutdown_timeout_secs`
-whatever is still running is dropped and the process exits, so a stuck request
-cannot block a deploy. Set your orchestrator's termination grace period a bit
-above that value.
+| Key | Default | Description |
+|---|---|---|
+| `listen` | required | Address to bind, e.g. `0.0.0.0:8080`. |
+| `max_body_bytes` | `4194304` | Largest accepted request body. |
+| `request_timeout_secs` | `120` | Whole-request limit up to the first response byte. |
+| `stream_idle_timeout_secs` | `60` | Longest silence tolerated inside a stream. |
+| `shutdown_timeout_secs` | `30` | How long shutdown waits for in-flight requests. |
+| `log_format` | `"json"` | `"json"` or `"text"`. |
 
-### Docker
+`[[clients]]`
 
-```bash
-docker build -t llm-gateway .
+| Key | Default | Description |
+|---|---|---|
+| `id` | required | Client name, used in usage records and logs. |
+| `api_key_env` | required | Environment variable holding the client's key. |
+| `rate_limit` | none | `{ requests_per_minute, burst }`; see [Rate limiting](#rate-limiting). |
 
-docker run --rm -p 8080:8080 \
-  -v "$PWD/config.toml:/etc/gateway/config.toml:ro" \
-  -v gateway-data:/data \
-  -e GW_KEY_RESUME_TAILOR -e OPENAI_API_KEY -e GW_ADMIN_KEY \
-  llm-gateway
-```
+`[[providers]]`
 
-The image is built in two stages and runs the binary on
-`gcr.io/distroless/cc-debian12:nonroot` (no shell, non-root user). In your
-config, listen on `0.0.0.0:8080` and set `sqlite_path = "/data/gateway.db"` so
-the usage database lands on the volume. Distroless has no shell or `curl`, so
-use your orchestrator's HTTP probe on `GET /health` rather than a Docker
-`HEALTHCHECK`. `config.example.toml` is included at
-`/etc/gateway/config.example.toml` for reference.
+| Key | Default | Description |
+|---|---|---|
+| `name` | required | Unique provider name, used by `[routing]`. |
+| `kind` | required | `"openai"`, `"anthropic"` or `"ollama"`. |
+| `base_url` | required | Provider endpoint, e.g. `https://api.openai.com/v1`. |
+| `api_key_env` | required except for `ollama` | Environment variable holding the upstream key. |
+| `models` | required | Globs of model names this provider serves, e.g. `["gpt-*"]`. |
+| `timeout_secs` | `60` | Bounds one provider call (and the wait for stream headers). |
 
-## Providers, routing and fallback
+`[cache]`: `enabled` (`true`), `max_entries` (`10000`), `ttl_secs` (`3600`),
+`only_deterministic` (`true`). `[redaction]`: `enabled` (`true`), `patterns`
+(all built-ins), `custom`. `[usage]`: `sqlite_path`. `[admin]`: `api_key_env`.
+Details are in the feature sections below.
 
-Three provider kinds are supported, each translated to and from the OpenAI
-format so clients never change:
+## Features
+
+### Providers, routing and fallback
 
 | `kind` | Upstream API | `api_key_env` |
 |---|---|---|
-| `openai` | chat completions (also OpenAI-compatible servers) | required |
+| `openai` | Chat completions (also OpenAI-compatible servers) | required |
 | `anthropic` | Messages API (`/v1/messages`) | required |
 | `ollama` | `/api/chat` | optional (only behind an authenticating proxy) |
 
@@ -168,83 +217,104 @@ rules = [
 ]
 ```
 
-**Routing.** The first rule whose `model` glob matches picks the providers, in
-order. A provider named in a rule is used even if its own `models` list does
-not match, and the model name is sent to it as written, so the provider must
-know that name. Models no rule matches go to every provider whose `models`
-list matches, in config order. With no `[routing]` section, that is all
-routing there is.
+**Routing.** The first rule whose `model` glob matches selects the providers,
+in order. A provider named in a rule is used even if its own `models` list
+does not match, and the model name is sent to it unchanged, so that provider
+must know the name. Models that match no rule go to every provider whose
+`models` list matches, in config order. Without a `[routing]` section that is
+all the routing there is.
 
-**Fallback.** Only *retryable* failures move on to the next provider:
-timeouts, connection errors, `429` and `5xx`.
+**Fallback.** Only retryable failures move on to the next provider: timeouts,
+connection errors, `429` and `5xx`.
 
 - If the first provider rejects the request itself (`400`, `404`, `422`), no
   other provider is tried and its message is passed through: `400`/`422` as
   `400 invalid_request_error`, `404` as `404 model_not_found`. A provider
-  answering `401`/`403` means the *gateway's* key was refused, so the client
-  gets a `502`, not a message about its own key.
+  answering `401`/`403` means the gateway's own key was refused, so the client
+  gets a `502` rather than a message about its own key.
 - If every provider fails, the client gets `502 upstream_error` listing each
-  attempt. A rejection that follows an earlier outage is reported this way too,
-  because a fallback may reject a model name the primary would have accepted.
-- Streams can fall back only until the first chunk has been sent; a failure
+  attempt. A rejection that follows an earlier outage is reported this way
+  too, because a fallback may reject a model name the primary would accept.
+- A stream can fall back only until its first chunk has been sent; a failure
   after that arrives as an error event and the stream ends.
 - Usage is recorded under the provider that actually answered.
 
 **Translation notes.**
 
-- Anthropic: system messages become the top-level `system` field;
-  `max_tokens` is mandatory there, so requests without it get 4096;
-  `stop` becomes `stop_sequences`. OpenAI-only options with no equivalent
-  (`stream_options`, `user`, `n`, ...) are not forwarded, and values outside
-  Anthropic's ranges (such as `temperature` above 1) are rejected by Anthropic
-  and passed through as a `400`.
+- Anthropic: system messages become the top-level `system` field. `max_tokens`
+  is mandatory there, so requests without it get 4096. `stop` becomes
+  `stop_sequences`. OpenAI-only options with no equivalent (`stream_options`,
+  `user`, `n`, and similar) are not forwarded. Values outside Anthropic's
+  ranges (for example `temperature` above 1) are rejected by Anthropic and
+  passed through as a `400`.
 - Ollama: `max_tokens` becomes `options.num_predict`; `temperature`, `top_p`,
-  `seed` and `stop` move under `options`; token counts come from
-  `prompt_eval_count` and `eval_count` (when Ollama omits them, no usage is
-  recorded).
-- Only plain text messages are translated: tool calls, images and other
+  `seed` and `stop` move under `options`. Token counts come from
+  `prompt_eval_count` and `eval_count`; when Ollama omits them, no usage is
+  recorded.
+- Only plain text messages are translated. Tool calls, images and other
   content types are not.
 
-## PII redaction
+### PII redaction
 
 With a `[redaction]` section, sensitive values in message contents are
 replaced by placeholders before the request reaches the cache or any
-provider, and put back in the response:
+provider, and restored in the response:
 
 ```text
 client sends   Mail alice@example.com or call +91 98765 43210
 provider sees  Mail <EMAIL_1> or call <PHONE_1>
-client gets    (the provider's reply, with <EMAIL_1> / <PHONE_1> restored)
+client gets    the provider's reply, with <EMAIL_1> and <PHONE_1> restored
 ```
 
-Placeholders are numbered per request and the same value always gets the same
-placeholder within a request, so the model can still refer to "<EMAIL_1>"
-consistently. Restoration also works on streamed responses, even when a
-placeholder is split across chunks.
+Placeholders are numbered per request, and the same value always receives the
+same placeholder within a request, so the model can refer to it consistently.
+Restoration also works on streamed responses, including when a placeholder is
+split across chunks.
 
-Built-in patterns (`patterns`, all enabled when omitted): `email`,
-`phone_in` (Indian mobile numbers), `phone_intl` (`+` country-code numbers),
-`credit_card` (13-19 digits that pass the Luhn checksum) and `pan_in` (Indian
-PAN). Add your own with `custom = [{ name = "EMPLOYEE_ID", regex = "EMP-\\d{6}" }]`;
-`name` (upper-case letters, digits, `_`) becomes the placeholder label. An
-unknown pattern name or an invalid regex stops startup with a clear message.
+Built-in patterns (`patterns`; all are enabled when omitted):
+
+| Pattern | Matches |
+|---|---|
+| `email` | Email addresses |
+| `phone_in` | Indian mobile numbers |
+| `phone_intl` | Numbers with a `+` country code |
+| `credit_card` | 13-19 digit numbers that pass the Luhn checksum |
+| `pan_in` | Indian PAN |
+
+Add your own with
+`custom = [{ name = "EMPLOYEE_ID", regex = "EMP-\\d{6}" }]`. The `name`
+(upper-case letters, digits and `_`) becomes the placeholder label. An unknown
+pattern name or an invalid regex stops startup with a clear message.
 
 Things to know:
 
 - This is pattern matching, not a guarantee: names, addresses and anything
-  that does not match a pattern are sent as written.
+  that matches no pattern are sent as written.
 - Only message `content` is redacted, not other request fields.
-- The cache stores *masked* responses and restores each request's own values,
-  so it holds no PII at rest; two requests that differ only in a masked value
+- The cache stores masked responses and restores each request's own values,
+  so it holds no PII at rest. Two requests that differ only in a masked value
   can share a cache entry.
-- Original values are never logged (debug logs record only how many values
-  were masked).
 - A model may rewrite or drop a placeholder in its reply; a rewritten one is
   returned as the model wrote it.
 
-## Rate limiting
+### Response cache
 
-Give a client a `rate_limit` in its `[[clients]]` entry to throttle it:
+With a `[cache]` section, identical non-streaming requests are answered from
+memory instead of calling a provider. The key is a SHA-256 over the client,
+model, messages (whitespace and line endings normalized) and all parameters,
+so clients never see each other's cached answers.
+
+By default (`only_deterministic = true`) only requests with
+`"temperature": 0` are cached. Per request, send `X-Gateway-Cache: on` to
+cache anyway, or `X-Gateway-Cache: off` to bypass the cache. When the cache is
+enabled every response carries `X-Gateway-Cache: hit` or `miss`; streamed and
+non-cacheable requests are reported as `miss`. Failed upstream calls are never
+cached. Cache hits are recorded in usage with `cache_hit = true` and cost 0
+(token counts are those of the cached response).
+
+### Rate limiting
+
+Give a client a `rate_limit` to throttle it:
 
 ```toml
 [[clients]]
@@ -254,41 +324,183 @@ rate_limit = { requests_per_minute = 60, burst = 10 }
 ```
 
 Each client has its own token bucket of `burst` requests that refills at
-`requests_per_minute`. A request over the limit gets `429` with an OpenAI-style
-`rate_limit_error` body and a `Retry-After` header (whole seconds). Streaming
-and cached requests count too, and the check runs right after authentication,
-so rejected requests never reach the cache or a provider. Requests that fail
-authentication use up nobody's allowance. Clients without `rate_limit` are
-not throttled; limits are per process and reset on restart.
+`requests_per_minute`. A request over the limit gets `429` with an
+OpenAI-style `rate_limit_error` body and a `Retry-After` header in whole
+seconds. Streaming and cached requests count too. The check runs right after
+authentication, so rejected requests never reach the cache or a provider, and
+requests that fail authentication use up nobody's allowance. Clients without
+`rate_limit` are not throttled. Limits are per process and reset on restart.
 
-## Response cache
+### Usage metering
 
-With a `[cache]` section, identical non-streaming requests are answered from
-memory instead of calling the provider. The key is a SHA-256 over the client,
-model, messages (whitespace and line endings normalized) and all parameters,
-so clients never see each other's cached answers.
+With a `[usage]` section, every successful request is recorded in SQLite:
+client, provider, model, prompt and completion tokens, cost and latency. Prices
+come from `[pricing]` in USD per 1M tokens, keyed by `provider/model` globs
+(the most specific match wins; a model with no entry is recorded at cost 0 and
+a warning is logged). For streaming requests the gateway asks the upstream for
+usage and reads it from the final chunk; if your client did not ask for usage,
+that chunk is not forwarded to it. A failure to record usage is logged at
+`warn` and never fails the request.
 
-By default (`only_deterministic = true`) only requests with
-`"temperature": 0` are cached. Per request, send `X-Gateway-Cache: on` to
-cache anyway, or `X-Gateway-Cache: off` to bypass the cache. Every response
-carries `X-Gateway-Cache: hit` or `miss` when the cache is enabled; streamed
-and non-cacheable requests are reported as `miss`. Failed upstream calls are
-never cached. Cache hits are recorded in usage with `cache_hit = true` and
-cost 0 (token counts are those of the cached response).
+```toml
+[usage]
+sqlite_path = "gateway.db"
 
-## Endpoints
+[admin]
+api_key_env = "GW_ADMIN_KEY"     # must differ from every client key
 
-| Endpoint | Description |
+[pricing]
+"openai/gpt-4o-mini" = { input = 0.15, output = 0.60 }
+"ollama/*"           = { input = 0.0,  output = 0.0 }
+```
+
+```bash
+curl -H "Authorization: Bearer $GW_ADMIN_KEY" \
+  "localhost:8080/admin/usage?client=resume-tailor&from=2026-01-01&to=2026-02-01"
+```
+
+```json
+{"totals":[{"client":"resume-tailor","provider":"openai","model":"gpt-4o-mini",
+  "requests":42,"prompt_tokens":5120,"completion_tokens":3310,"total_tokens":8430,
+  "cost_usd":0.002754,"cache_hits":6}]}
+```
+
+`client`, `from` (inclusive) and `to` (exclusive) are optional. Times are
+RFC 3339 or `YYYY-MM-DD` (UTC). The response lists totals per
+client, provider and model.
+
+## API reference
+
+### Endpoints
+
+| Endpoint | Auth | Description |
+|---|---|---|
+| `GET /health` | none | Liveness probe. Returns `{"status":"ok"}`. |
+| `POST /v1/chat/completions` | gateway key | OpenAI chat completions, streaming or not. |
+| `GET /admin/usage` | admin key | Usage totals. Exists only when `[usage]` and `[admin]` are configured. |
+
+Authenticate with `Authorization: Bearer <key>`.
+
+### Headers
+
+| Header | Direction | Meaning |
+|---|---|---|
+| `X-Request-Id` | request, response | Optional on requests (short, letters, digits, `-`, `_`, `.`); otherwise generated. Returned on every response and attached to every log line for the request. |
+| `X-Gateway-Cache` | request | `on` or `off` to override the cache policy for this request. Any other value is a `400`. |
+| `X-Gateway-Cache` | response | `hit` or `miss`, when the cache is enabled. |
+| `X-Gateway-Provider` | response | Name of the provider that produced the answer (for a cache hit, the one that originally did). |
+| `Retry-After` | response | Seconds to wait, on `429`. |
+
+### Errors
+
+Errors use the OpenAI JSON shape, `{"error": {"message", "type", ...}}`.
+
+| Status | `error.type` | When |
+|---|---|---|
+| `400` | `invalid_request_error` | Malformed request, or a provider rejected it (`400`/`422`). |
+| `401` | `authentication_error` | Missing or unknown API key. |
+| `404` | `model_not_found` | No provider serves the model, or a provider reports it unknown. |
+| `413` | `invalid_request_error` | Request body larger than `max_body_bytes`. |
+| `429` | `rate_limit_error` | Client over its rate limit. |
+| `500` | `internal_error` | Unexpected gateway failure (details are in the logs only). |
+| `502` | `upstream_error` | Every provider failed, or the gateway's own provider key was refused. |
+| `504` | `timeout_error` | The request exceeded `request_timeout_secs`. |
+
+An error that occurs after a stream has started cannot change the HTTP
+status, so it is sent as a final `data:` event with the same error shape and
+the stream ends without `[DONE]`.
+
+## Operations
+
+### Logs
+
+Logs are JSON, one object per line on stdout. Set `log_format = "text"` for
+readable lines during development, and `RUST_LOG` to change the level
+(default `info`). Every request gets an id, which is returned in the
+`X-Request-Id` response header. Every line logged while handling the request
+carries it, together with the client once known, in the `span` object:
+
+```json
+{"timestamp":"2026-12-02T10:00:00Z","level":"INFO","message":"request completed","method":"POST","path":"/v1/chat/completions","status":200,"latency_ms":412,"target":"gateway_server::middleware","span":{"request_id":"7b0c...","client":"resume-tailor","name":"request"}}
+```
+
+`latency_ms` is the time until the response starts; a stream keeps flowing
+after that. `/health` is logged only at `debug`, so probes do not fill the log.
+
+### Limits and timeouts
+
+| Setting (`[server]`) | Default | Meaning |
+|---|---|---|
+| `max_body_bytes` | 4 MiB | Larger bodies get `413`. Checked after authentication, so unauthenticated callers get `401` and their body is never read. |
+| `request_timeout_secs` | 120 | Limit on handling a request up to its first response byte: body read, cache, every provider attempt including fallbacks, and the wait for the first stream chunk. Over it: `504`. Keep it above the sum of the `timeout_secs` of the providers in your longest fallback chain. |
+| `stream_idle_timeout_secs` | 60 | A stream that sends nothing for this long is cut off with an error event and its upstream request is dropped. A healthy stream may run as long as it needs. |
+| `shutdown_timeout_secs` | 30 | See below. |
+
+### Graceful shutdown
+
+On `SIGTERM` or Ctrl-C the gateway stops accepting connections and lets
+in-flight requests, streams included, finish. After `shutdown_timeout_secs`
+whatever is still running is dropped and the process exits, so a stuck request
+cannot block a deploy. Set your orchestrator's termination grace period a
+little above that value.
+
+### Docker
+
+```bash
+docker build -t llm-gateway .
+
+docker run --rm -p 8080:8080 \
+  -v "$PWD/config.toml:/etc/gateway/config.toml:ro" \
+  -v gateway-data:/data \
+  -e GW_KEY_RESUME_TAILOR -e OPENAI_API_KEY -e GW_ADMIN_KEY \
+  llm-gateway
+```
+
+Pass one `-e` per `api_key_env` named in your config. The image is built in
+two stages and runs the binary on `gcr.io/distroless/cc-debian12:nonroot`: no
+shell, non-root user. In the config, listen on `0.0.0.0:8080` and keep the
+SQLite database on the volume (`sqlite_path = "/data/gateway.db"`; the working
+directory is `/data`, so a relative path lands there too).
+
+Distroless has no shell or `curl`, so use your orchestrator's HTTP probe on
+`GET /health` rather than a Docker `HEALTHCHECK`. `config.example.toml` is
+included in the image at `/etc/gateway/config.example.toml`.
+
+## Security notes
+
+- **Keys stay in the environment.** The config file holds only variable names.
+  Client keys and the admin key are compared in constant time. Do not commit
+  `.env` files or `gateway.db`.
+- **The admin key is separate.** `GET /admin/usage` covers every client, so it
+  has its own key, and startup fails if it equals any client key.
+- **Authentication comes first.** Unauthenticated requests are rejected before
+  the body is read or any other work is done.
+- **Logs.** The gateway does not log prompts or responses. Provider error
+  messages are logged and can, in rare cases, quote part of a request; redacted
+  values appear in them only as placeholders.
+- **Redaction limits.** See [PII redaction](#pii-redaction): detection is
+  pattern based and covers message content only.
+- **Single-process state.** The rate limiter and cache live in memory, so
+  they reset on restart and are not shared between instances.
+
+## Architecture
+
+A Cargo workspace with a strict dependency direction: `gateway-core` depends on
+nothing internal, `gateway-providers` and `gateway-policies` depend on core,
+and `gateway-server` depends on all three.
+
+| Crate | Responsibility |
 |---|---|
-| `GET /health` | Liveness probe, no auth. |
-| `POST /v1/chat/completions` | OpenAI chat completions. Needs `Authorization: Bearer <gateway key>`. May return `429` (rate limited). The response header `X-Gateway-Provider` names the provider that answered. |
-| `GET /admin/usage` | Usage totals. Needs the admin key; only exists when `[usage]` and `[admin]` are configured. |
+| `gateway-core` | Domain types, the traits for every stage, and the request pipeline. No I/O crates. |
+| `gateway-providers` | OpenAI, Anthropic and Ollama adapters and the shared streaming engine. |
+| `gateway-policies` | Authentication, routing, rate limiting, redaction, cache, pricing and the SQLite usage store. |
+| `gateway-server` | The axum application: config, routes, middleware, and the composition root in `main.rs`. |
 
-Errors use the OpenAI JSON shape (`{"error": {"message", "type", ...}}`):
-401 `authentication_error`, 429 `rate_limit_error`, 400 `invalid_request_error`,
-413 `invalid_request_error` (body too large), 404 `model_not_found` (also when a
-provider rejects the model), 504 `timeout_error`,
-502 `upstream_error`, 500 `internal_error`.
+Every stage (provider, router, rate limiter, redactor, cache, pricing, usage
+sink) sits behind a trait in `gateway-core` and is used as `Arc<dyn Trait>`;
+concrete types are constructed only in `main.rs`. New behaviour is added with
+a new trait implementation rather than by editing the pipeline. The full
+design is in [`docs/SPEC.md`](docs/SPEC.md).
 
 ## Development
 
@@ -298,9 +510,11 @@ cargo clippy --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-Tests never call real providers: end-to-end tests in `tests/` start the real
-binary against `wiremock` upstreams using fixtures in `tests/fixtures/`.
+All three must pass before a change is committed. Tests never call real
+providers: unit tests sit next to the code, and the end-to-end tests in
+`tests/` start the real binary against `wiremock` upstreams using the fixtures
+in `tests/fixtures/`.
 
-Workspace layout: `gateway-core` (types, traits, pipeline; no I/O),
-`gateway-providers` (upstream adapters), `gateway-policies` (auth, routing, pricing, SQLite usage store),
-`gateway-server` (axum app and composition root in `main.rs`).
+Changes are made on a branch from `main` (one change per branch and pull
+request). Keep this README and `config.example.toml` in step with behaviour
+and configuration changes.
