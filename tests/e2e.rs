@@ -1162,6 +1162,30 @@ async fn literal_placeholder_text_in_the_request_is_not_rewritten_in_the_reply()
 }
 
 #[tokio::test]
+async fn a_card_number_next_to_other_digits_never_reaches_the_upstream() {
+    let upstream = MockServer::start().await;
+    mock_echo_upstream(&upstream).await;
+    let gw = start_gateway_with(&upstream, REDACTION_CONFIG, vec![]).await;
+
+    let text = "pay 4111111111111111 99, order 12 4111111111111111";
+    let mut body = chat_body(false);
+    body["messages"][0]["content"] = json!(text);
+    let resp = gw.chat(Some(GATEWAY_KEY), body).await;
+    let reply: Value = resp.json().await.unwrap();
+
+    let sent = upstream_bodies(&upstream).await;
+    assert!(
+        !sent[0].contains("4111"),
+        "upstream saw the card: {}",
+        sent[0]
+    );
+    assert_eq!(
+        reply["choices"][0]["message"]["content"],
+        format!("echo: {text}")
+    );
+}
+
+#[tokio::test]
 async fn without_a_redaction_section_values_are_sent_as_is() {
     let upstream = MockServer::start().await;
     mock_echo_upstream(&upstream).await;
