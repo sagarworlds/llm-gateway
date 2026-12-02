@@ -87,7 +87,7 @@ Prerequisites: a recent stable Rust toolchain, or Docker.
 ```bash
 cp config.example.toml config.toml        # edit clients and providers as needed
 
-# Keys are read from the environment variables named by `api_key_env`.
+# Keys are read from the environment variables named by `api_key_env`. Leading and trailing whitespace (such as a trailing newline) is ignored.
 export GW_KEY_RESUME_TAILOR="choose-a-long-random-key"   # what your client presents
 export OPENAI_API_KEY="sk-..."                            # what the gateway presents upstream
 export ANTHROPIC_API_KEY="sk-ant-..."                     # or delete the anthropic provider
