@@ -431,6 +431,44 @@ async fn upstream_failure_maps_to_502_upstream_error() {
 }
 
 #[tokio::test]
+async fn upstream_url_is_not_exposed_to_clients_but_is_logged_once() {
+    // Nothing listens on this port, so every call fails at connect time. The
+    // path and query stand in for internal topology and a token in `base_url`.
+    let dead = format!(
+        "http://127.0.0.1:{}/internal-path?token=abc123",
+        free_port()
+    );
+    let gw = spawn_captured(|listen| config_toml(listen, &dead, "", ""), "warn").await;
+    let http = reqwest::Client::new();
+
+    for stream in [false, true] {
+        let resp = http
+            .post(format!("{}/v1/chat/completions", gw.base))
+            .bearer_auth(GATEWAY_KEY)
+            .json(&chat_body(stream))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 502, "stream = {stream}");
+        let text = resp.text().await.unwrap();
+        for secret in ["127.0.0.1", "internal-path", "abc123", "http://"] {
+            assert!(!text.contains(secret), "client saw `{secret}`: {text}");
+        }
+        let body: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["error"]["type"], "upstream_error");
+        let message = body["error"]["message"].as_str().unwrap();
+        assert!(message.contains("`openai`"), "{message}");
+        assert!(message.contains("connect"), "{message}");
+    }
+
+    // The detail stays in the server log: one "provider call failed" line per
+    // failed attempt (two requests, one attempt each), each carrying the URL.
+    let logs = gw.kill().await;
+    let with_url = logs.lines().filter(|l| l.contains("internal-path")).count();
+    assert_eq!(with_url, 2, "logs were: {logs}");
+}
+
+#[tokio::test]
 async fn unknown_model_returns_404_model_not_found() {
     let upstream = MockServer::start().await;
     let gw = start_gateway(&upstream).await;

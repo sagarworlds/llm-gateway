@@ -59,6 +59,7 @@ mod tests {
             status: Some(if retryable { 503 } else { 400 }),
             message: "boom".into(),
             retryable,
+            detail: None,
         }
     }
 

@@ -379,6 +379,7 @@ fn log_provider_failure(ctx: &RequestContext, model: &str, err: &ProviderError) 
         status = ?err.status,
         retryable = err.retryable,
         error = %err.message,
+        detail = err.detail.as_deref(),
         "provider call failed"
     );
 }
@@ -404,6 +405,7 @@ fn log_stream_errors(ctx: RequestContext, model: String, stream: ChatStream) -> 
                 provider = %err.provider,
                 model = %model,
                 error = %err.message,
+                detail = err.detail.as_deref(),
                 "provider stream failed"
             );
         }
@@ -894,6 +896,7 @@ mod tests {
                 status: Some(if retryable { 503 } else { 400 }),
                 message: format!("{} failed", self.name),
                 retryable,
+                detail: None,
             }
         }
     }
