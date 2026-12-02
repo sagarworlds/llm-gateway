@@ -15,6 +15,9 @@ OpenAI SDK's `base_url` at the gateway and keep your code unchanged. See
 - Per-client gateway API keys; upstream keys stay on the server.
 - OpenAI-shaped error responses.
 - `GET /health`.
+- Operations: JSON logs with a request id on every line, `X-Request-Id`
+  header, graceful shutdown, request/stream timeouts, request body size limit
+  and a multi-stage distroless Docker image.
 - Usage metering: tokens, cost and latency per request in SQLite, priced from
   config, with a `GET /admin/usage` report.
 - Response cache for non-streaming requests (in-process, TTL-bounded), with
@@ -26,8 +29,6 @@ OpenAI SDK's `base_url` at the gateway and keep your code unchanged. See
 
 ## Proposed
 
-- Hardening: graceful shutdown, request timeouts, body size limit, JSON logs
-  with request ids, Dockerfile.
 - Later ideas: caching streamed responses, translating tool calls between
   providers, Redis-backed cache and rate limiter, per-client budgets.
 
@@ -82,6 +83,64 @@ curl -H "Authorization: Bearer $GW_ADMIN_KEY" \
 `client`, `from` (inclusive) and `to` (exclusive) are optional; times are
 RFC 3339 or `YYYY-MM-DD` (UTC). The response lists totals per
 client/provider/model.
+
+## Running in production
+
+### Logs
+
+Logs are JSON, one object per line on stdout (`log_format = "text"` gives
+readable lines for development; `RUST_LOG` sets the level, default `info`).
+Every request gets an id, taken from a short, safe `X-Request-Id` request
+header or generated, and returned in the `X-Request-Id` response header. Every
+log line written while handling the request carries it, with the caller's
+client id once known, in the `span` object:
+
+```json
+{"timestamp":"2026-12-02T10:00:00Z","level":"INFO","message":"request completed","method":"POST","path":"/v1/chat/completions","status":200,"latency_ms":412,"target":"gateway_server::middleware","span":{"request_id":"7b0c...","client":"resume-tailor","name":"request"}}
+```
+
+`latency_ms` is the time until the response *starts*; a stream keeps flowing
+after that. `/health` is only logged at `debug` so probes do not fill the log.
+Message text and original (redacted) values are never logged.
+
+### Limits and timeouts
+
+All in `[server]`, all optional:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `max_body_bytes` | 4 MiB | Larger request bodies get `413`. Checked after authentication, so unauthenticated callers get `401` and are never read. |
+| `request_timeout_secs` | 120 | Whole-request limit up to the first response byte (body read, cache, every provider attempt including fallbacks, wait for the first stream chunk). Over it: `504` with `timeout_error`. Keep it above the sum of the `timeout_secs` of the providers in your longest fallback chain. |
+| `stream_idle_timeout_secs` | 60 | A stream that sends nothing for this long is cut off with an error event (and the upstream request is dropped). A healthy stream may run as long as it likes. |
+| `shutdown_timeout_secs` | 30 | See below. |
+
+### Graceful shutdown
+
+On `SIGTERM` or Ctrl-C the gateway stops accepting connections and lets
+in-flight requests, streams included, finish. After `shutdown_timeout_secs`
+whatever is still running is dropped and the process exits, so a stuck request
+cannot block a deploy. Set your orchestrator's termination grace period a bit
+above that value.
+
+### Docker
+
+```bash
+docker build -t llm-gateway .
+
+docker run --rm -p 8080:8080 \
+  -v "$PWD/config.toml:/etc/gateway/config.toml:ro" \
+  -v gateway-data:/data \
+  -e GW_KEY_RESUME_TAILOR -e OPENAI_API_KEY -e GW_ADMIN_KEY \
+  llm-gateway
+```
+
+The image is built in two stages and runs the binary on
+`gcr.io/distroless/cc-debian12:nonroot` (no shell, non-root user). In your
+config, listen on `0.0.0.0:8080` and set `sqlite_path = "/data/gateway.db"` so
+the usage database lands on the volume. Distroless has no shell or `curl`, so
+use your orchestrator's HTTP probe on `GET /health` rather than a Docker
+`HEALTHCHECK`. `config.example.toml` is included at
+`/etc/gateway/config.example.toml` for reference.
 
 ## Providers, routing and fallback
 
@@ -227,7 +286,8 @@ cost 0 (token counts are those of the cached response).
 
 Errors use the OpenAI JSON shape (`{"error": {"message", "type", ...}}`):
 401 `authentication_error`, 429 `rate_limit_error`, 400 `invalid_request_error`,
-404 `model_not_found` (also when a provider rejects the model),
+413 `invalid_request_error` (body too large), 404 `model_not_found` (also when a
+provider rejects the model), 504 `timeout_error`,
 502 `upstream_error`, 500 `internal_error`.
 
 ## Development

@@ -156,6 +156,47 @@ pub struct PriceConfig {
 #[serde(deny_unknown_fields)]
 pub struct ServerConfig {
     pub listen: String,
+    /// Largest accepted request body, in bytes.
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    /// Bound on handling a request up to its first response byte.
+    #[serde(default = "default_request_timeout_secs")]
+    pub request_timeout_secs: u64,
+    /// A stream that sends nothing for this long is cut off.
+    #[serde(default = "default_stream_idle_timeout_secs")]
+    pub stream_idle_timeout_secs: u64,
+    /// How long shutdown waits for in-flight requests before closing them.
+    #[serde(default = "default_shutdown_timeout_secs")]
+    pub shutdown_timeout_secs: u64,
+    #[serde(default)]
+    pub log_format: LogFormat,
+}
+
+/// Format of log lines on stdout.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogFormat {
+    /// One JSON object per line (default; for log pipelines).
+    #[default]
+    Json,
+    /// Human-readable lines, for local development.
+    Text,
+}
+
+fn default_max_body_bytes() -> usize {
+    4 * 1024 * 1024
+}
+
+fn default_request_timeout_secs() -> u64 {
+    120
+}
+
+fn default_stream_idle_timeout_secs() -> u64 {
+    60
+}
+
+fn default_shutdown_timeout_secs() -> u64 {
+    30
 }
 
 /// A `[[clients]]` entry: an application allowed to call the gateway.
@@ -276,6 +317,11 @@ pub struct ResolvedPrice {
 #[derive(Debug)]
 pub struct ResolvedConfig {
     pub listen: String,
+    pub max_body_bytes: usize,
+    pub request_timeout: Duration,
+    pub stream_idle_timeout: Duration,
+    pub shutdown_timeout: Duration,
+    pub log_format: LogFormat,
     pub clients: Vec<ResolvedClient>,
     pub providers: Vec<ResolvedProvider>,
     /// Empty when no `[routing]` section is configured.
@@ -394,6 +440,11 @@ impl Config {
 
         Ok(ResolvedConfig {
             listen: self.server.listen,
+            max_body_bytes: self.server.max_body_bytes,
+            request_timeout: Duration::from_secs(self.server.request_timeout_secs),
+            stream_idle_timeout: Duration::from_secs(self.server.stream_idle_timeout_secs),
+            shutdown_timeout: Duration::from_secs(self.server.shutdown_timeout_secs),
+            log_format: self.server.log_format,
             clients,
             providers,
             routing_rules: self
@@ -441,6 +492,17 @@ impl Config {
                 "server.listen `{}` is not a valid host:port address",
                 self.server.listen
             ));
+        }
+        let server = &self.server;
+        for (name, value) in [
+            ("max_body_bytes", server.max_body_bytes as u64),
+            ("request_timeout_secs", server.request_timeout_secs),
+            ("stream_idle_timeout_secs", server.stream_idle_timeout_secs),
+            ("shutdown_timeout_secs", server.shutdown_timeout_secs),
+        ] {
+            if value == 0 {
+                return invalid(format!("server.{name} must be > 0"));
+            }
         }
         if self.clients.is_empty() {
             return invalid("at least one [[clients]] entry is required".into());
@@ -1011,6 +1073,48 @@ mod tests {
             parse_str(&unknown_field),
             Err(ConfigError::Parse { .. })
         ));
+    }
+
+    #[test]
+    fn server_limits_have_defaults() {
+        let cfg = parse_str(VALID).unwrap();
+        assert_eq!(cfg.max_body_bytes, 4 * 1024 * 1024);
+        assert_eq!(cfg.request_timeout, Duration::from_secs(120));
+        assert_eq!(cfg.stream_idle_timeout, Duration::from_secs(60));
+        assert_eq!(cfg.shutdown_timeout, Duration::from_secs(30));
+        assert_eq!(cfg.log_format, LogFormat::Json);
+    }
+
+    #[test]
+    fn server_limits_can_be_overridden() {
+        let text = VALID.replace(
+            "listen = \"127.0.0.1:8080\"",
+            "listen = \"127.0.0.1:8080\"\nmax_body_bytes = 1024\nrequest_timeout_secs = 5\n\
+             stream_idle_timeout_secs = 6\nshutdown_timeout_secs = 7\nlog_format = \"text\"",
+        );
+        let cfg = parse_str(&text).unwrap();
+        assert_eq!(cfg.max_body_bytes, 1024);
+        assert_eq!(cfg.request_timeout, Duration::from_secs(5));
+        assert_eq!(cfg.stream_idle_timeout, Duration::from_secs(6));
+        assert_eq!(cfg.shutdown_timeout, Duration::from_secs(7));
+        assert_eq!(cfg.log_format, LogFormat::Text);
+    }
+
+    #[test]
+    fn rejects_zero_limits_and_unknown_log_formats() {
+        for bad in [
+            "max_body_bytes = 0",
+            "request_timeout_secs = 0",
+            "stream_idle_timeout_secs = 0",
+            "shutdown_timeout_secs = 0",
+            "log_format = \"xml\"",
+        ] {
+            let text = VALID.replace(
+                "listen = \"127.0.0.1:8080\"",
+                &format!("listen = \"127.0.0.1:8080\"\n{bad}"),
+            );
+            assert!(parse_str(&text).is_err(), "{bad}");
+        }
     }
 
     #[test]

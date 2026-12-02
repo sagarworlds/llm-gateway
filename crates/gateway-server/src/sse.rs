@@ -1,6 +1,7 @@
 //! OpenAI-format wire encoding for responses and SSE chunks.
 
 use std::convert::Infallible;
+use std::time::Duration;
 
 use axum::response::sse::Event;
 use futures::{Stream, StreamExt};
@@ -81,25 +82,56 @@ pub fn chunk_to_json(chunk: &ChatChunk, created: u64) -> Value {
 ///
 /// Errors after the first byte cannot change the HTTP status, so they are
 /// sent as an error event and the stream is closed (no `[DONE]`, so clients
-/// can tell the response was cut short). Errors are already logged by the
-/// pipeline.
+/// can tell the response was cut short). Provider errors are already logged by
+/// the pipeline.
+///
+/// A stream that produces nothing for `options.idle_timeout` is treated as
+/// stalled: it is dropped (which cancels the upstream request) and ends with
+/// an error event, so a hung provider cannot hold a connection open forever.
 pub fn to_sse_events(
     stream: ChatStream,
-    created: u64,
+    options: SseOptions,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     // State is `None` once the terminating event has been emitted.
-    futures::stream::unfold(Some(stream), move |state| async move {
-        let mut stream = state?;
-        let (data, next) = match stream.next().await {
-            Some(Ok(chunk)) => (chunk_to_json(&chunk, created).to_string(), Some(stream)),
-            Some(Err(err)) => {
-                let message = format!("Upstream stream failed: {}", err.message);
-                (error_body("upstream_error", &message).to_string(), None)
-            }
-            None => ("[DONE]".to_owned(), None),
-        };
-        Some((Ok(Event::default().data(data)), next))
+    futures::stream::unfold(Some(stream), move |state| {
+        let options = options.clone();
+        async move {
+            let mut stream = state?;
+            let (data, next) = match tokio::time::timeout(options.idle_timeout, stream.next()).await
+            {
+                Ok(Some(Ok(chunk))) => (
+                    chunk_to_json(&chunk, options.created).to_string(),
+                    Some(stream),
+                ),
+                Ok(Some(Err(err))) => {
+                    let message = format!("Upstream stream failed: {}", err.message);
+                    (error_body("upstream_error", &message).to_string(), None)
+                }
+                Ok(None) => ("[DONE]".to_owned(), None),
+                Err(_) => {
+                    tracing::warn!(
+                        request_id = %options.request_id,
+                        idle_timeout_secs = options.idle_timeout.as_secs_f64(),
+                        "stream stalled; closing it"
+                    );
+                    let message = "Upstream stream stalled and was closed.";
+                    (error_body("timeout_error", message).to_string(), None)
+                }
+            };
+            Some((Ok(Event::default().data(data)), next))
+        }
     })
+}
+
+/// Settings for [`to_sse_events`].
+#[derive(Debug, Clone)]
+pub struct SseOptions {
+    /// `created` timestamp stamped on every chunk.
+    pub created: u64,
+    /// Longest silence tolerated between chunks.
+    pub idle_timeout: Duration,
+    /// For the log line written when a stream stalls.
+    pub request_id: String,
 }
 
 #[cfg(test)]
@@ -107,6 +139,14 @@ mod tests {
     use gateway_core::ProviderError;
 
     use super::*;
+
+    fn options() -> SseOptions {
+        SseOptions {
+            created: 1,
+            idle_timeout: Duration::from_secs(5),
+            request_id: "r".into(),
+        }
+    }
 
     fn usage() -> Usage {
         Usage {
@@ -162,7 +202,27 @@ mod tests {
     async fn clean_stream_ends_with_done() {
         let items: Vec<Result<ChatChunk, ProviderError>> = vec![Ok(ChatChunk::default())];
         let stream: ChatStream = Box::pin(futures::stream::iter(items));
-        let events: Vec<_> = to_sse_events(stream, 1).collect().await;
+        let events: Vec<_> = to_sse_events(stream, options()).collect().await;
+        assert_eq!(events.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stalled_stream_ends_with_a_timeout_error_and_no_done() {
+        // One chunk, then silence forever.
+        let stream: ChatStream = Box::pin(
+            futures::stream::iter(vec![Ok(ChatChunk::default())]).chain(futures::stream::pending()),
+        );
+        let options = SseOptions {
+            idle_timeout: Duration::from_millis(50),
+            ..options()
+        };
+        let events: Vec<_> = tokio::time::timeout(
+            Duration::from_secs(5),
+            to_sse_events(stream, options).collect::<Vec<_>>(),
+        )
+        .await
+        .expect("the stall must end the stream");
+        // The chunk, then the error event; no `[DONE]`.
         assert_eq!(events.len(), 2);
     }
 
@@ -179,7 +239,7 @@ mod tests {
             Ok(ChatChunk::default()),
         ];
         let stream: ChatStream = Box::pin(futures::stream::iter(items));
-        let events: Vec<_> = to_sse_events(stream, 1).collect().await;
+        let events: Vec<_> = to_sse_events(stream, options()).collect().await;
         // chunk + error event; nothing after the failure, no [DONE].
         assert_eq!(events.len(), 2);
     }

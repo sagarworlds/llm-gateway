@@ -3,9 +3,10 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::body::Bytes;
-use axum::extract::State;
+use axum::body::Body;
+use axum::extract::{Extension, State};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue};
+use axum::middleware;
 use axum::response::sse::{KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,7 +18,8 @@ use serde_json::json;
 
 use crate::admin::AdminState;
 use crate::api_error::ApiError;
-use crate::sse::{response_to_json, to_sse_events};
+use crate::middleware::{enforce_timeout, request_context, HttpSettings, RequestId};
+use crate::sse::{response_to_json, to_sse_events, SseOptions};
 
 /// Request header (`on|off`) overriding the cache policy; also the response
 /// header (`hit|miss`) reporting what happened.
@@ -29,15 +31,28 @@ const PROVIDER_HEADER: HeaderName = HeaderName::from_static("x-gateway-provider"
 /// Builds the application router around a fully composed [`Gateway`].
 ///
 /// `/admin/*` routes exist only when `admin` is `Some`.
-pub fn router(gateway: Arc<Gateway>, admin: Option<AdminState>) -> Router {
+///
+/// Every route gets a request id, a logging span and an access-log line, and
+/// is subject to the overall request timeout (`settings`).
+pub fn router(gateway: Arc<Gateway>, admin: Option<AdminState>, settings: HttpSettings) -> Router {
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/v1/chat/completions", post(chat_completions))
-        .with_state(gateway);
+        .with_state(ChatState { gateway, settings });
     if let Some(admin) = admin {
         app = app.merge(crate::admin::routes(admin));
     }
-    app
+    // Layers added last are outermost: the request context wraps the timeout,
+    // so even timed-out requests carry an id and are logged.
+    app.layer(middleware::from_fn_with_state(settings, enforce_timeout))
+        .layer(middleware::from_fn(request_context))
+}
+
+/// State of the chat route.
+#[derive(Clone)]
+struct ChatState {
+    gateway: Arc<Gateway>,
+    settings: HttpSettings,
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -46,18 +61,25 @@ async fn health() -> Json<serde_json::Value> {
 
 /// `POST /v1/chat/completions`, streaming or not depending on `stream`.
 ///
-/// The body is parsed by hand (not via `Json<T>`) so malformed input produces
-/// the OpenAI error shape, and only after authentication so unauthenticated
-/// callers always see 401.
+/// The body is read and parsed by hand (not via `Bytes`/`Json<T>`) so that
+/// oversized or malformed input produces the OpenAI error shape, and only
+/// *after* authentication: unauthenticated callers always see 401 and can
+/// never make the server buffer their body.
 async fn chat_completions(
-    State(gateway): State<Arc<Gateway>>,
+    State(state): State<ChatState>,
+    Extension(RequestId(request_id)): Extension<RequestId>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Body,
 ) -> Result<Response, ApiError> {
-    let request_id = uuid::Uuid::new_v4().to_string();
+    let gateway = &state.gateway;
     let mut ctx = gateway.authenticate(&request_id, bearer_token(&headers))?;
+    // Lets the access log and every later log line name the client.
+    tracing::Span::current().record("client", ctx.client.0.as_str());
 
     ctx.cache_preference = cache_preference(&headers).map_err(|err| reject(&ctx, err))?;
+    let body = read_body(&headers, body, state.settings.max_body_bytes)
+        .await
+        .map_err(|err| reject(&ctx, err))?;
     let request: ChatRequest = serde_json::from_slice(&body).map_err(|e| {
         reject(
             &ctx,
@@ -69,9 +91,16 @@ async fn chat_completions(
     let reply = gateway.handle(&ctx, &request).await?;
     let mut response = match reply.output {
         GatewayOutput::Complete(resp) => Json(response_to_json(&resp, created)).into_response(),
-        GatewayOutput::Stream(stream) => Sse::new(to_sse_events(stream, created))
-            .keep_alive(KeepAlive::default())
-            .into_response(),
+        GatewayOutput::Stream(stream) => {
+            let options = SseOptions {
+                created,
+                idle_timeout: state.settings.stream_idle_timeout,
+                request_id: ctx.request_id.clone(),
+            };
+            Sse::new(to_sse_events(stream, options))
+                .keep_alive(KeepAlive::default())
+                .into_response()
+        }
     };
     if let Ok(provider) = HeaderValue::from_str(&reply.provider) {
         response.headers_mut().insert(PROVIDER_HEADER, provider);
@@ -86,6 +115,51 @@ async fn chat_completions(
         );
     }
     Ok(response)
+}
+
+/// Reads the request body, refusing anything over `limit` bytes.
+///
+/// A declared `Content-Length` over the limit is refused without reading a
+/// byte; a body with no or a wrong length (chunked uploads) is cut off as soon
+/// as it exceeds the limit while being read.
+///
+/// # Errors
+/// [`GatewayError::PayloadTooLarge`] over the limit, [`GatewayError::BadRequest`]
+/// if the body cannot be read.
+async fn read_body(
+    headers: &HeaderMap,
+    body: Body,
+    limit: usize,
+) -> Result<axum::body::Bytes, GatewayError> {
+    let too_large = || GatewayError::PayloadTooLarge { limit_bytes: limit };
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<usize>().ok());
+    if declared.is_some_and(|len| len > limit) {
+        return Err(too_large());
+    }
+    axum::body::to_bytes(body, limit).await.map_err(|e| {
+        // `to_bytes` reports exceeding the limit and transport failures with
+        // one error type; a length-limit error names itself in its source chain.
+        if is_length_limit_error(&e) {
+            too_large()
+        } else {
+            GatewayError::BadRequest(format!("could not read request body: {e}"))
+        }
+    })
+}
+
+/// Whether `error`, or anything it wraps, is the body-length-limit error.
+fn is_length_limit_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    let mut current: Option<&(dyn std::error::Error + 'static)> = Some(error);
+    while let Some(err) = current {
+        if err.is::<http_body_util::LengthLimitError>() {
+            return true;
+        }
+        current = err.source();
+    }
+    false
 }
 
 /// Logs a request rejected by the HTTP layer (once, where it is created).
@@ -144,6 +218,53 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(header::AUTHORIZATION, HeaderValue::from_str(value).unwrap());
         h
+    }
+
+    fn headers_with_length(len: usize) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(len));
+        h
+    }
+
+    #[tokio::test]
+    async fn read_body_accepts_bodies_within_the_limit() {
+        let body = read_body(&headers_with_length(5), Body::from("hello"), 5)
+            .await
+            .unwrap();
+        assert_eq!(&body[..], b"hello");
+    }
+
+    #[tokio::test]
+    async fn read_body_refuses_a_declared_length_over_the_limit_unread() {
+        // The body itself is tiny; only the declared length is over.
+        let err = read_body(&headers_with_length(1000), Body::from("x"), 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GatewayError::PayloadTooLarge { limit_bytes: 10 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_body_cuts_off_undeclared_bodies_at_the_limit() {
+        // No Content-Length (as with chunked uploads): caught while reading.
+        let err = read_body(&HeaderMap::new(), Body::from(vec![0u8; 100]), 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            GatewayError::PayloadTooLarge { limit_bytes: 10 }
+        ));
+    }
+
+    #[tokio::test]
+    async fn read_body_reports_transport_failures_as_bad_requests() {
+        let broken = Body::from_stream(futures::stream::iter(vec![Err::<Vec<u8>, _>(
+            std::io::Error::other("connection reset"),
+        )]));
+        let err = read_body(&HeaderMap::new(), broken, 10).await.unwrap_err();
+        assert!(matches!(err, GatewayError::BadRequest(_)), "{err:?}");
     }
 
     #[test]
