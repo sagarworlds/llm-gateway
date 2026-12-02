@@ -68,6 +68,8 @@ translates to and from each provider's native API, streaming included.
 - Usage metering (tokens, cost, latency) in SQLite, priced from config, with a
   `GET /admin/usage` report.
 - OpenAI-shaped error responses.
+- One choice per request: `n` other than `1` is rejected with
+  `400 invalid_request_error` for every provider, streamed or not.
 - Operations: JSON logs with a request id on every line, `X-Request-Id`
   header, graceful shutdown, request and stream timeouts, request body size
   limit, `GET /health`, and a multi-stage distroless Docker image.
@@ -244,7 +246,7 @@ connection errors, `429` and `5xx`.
 - Anthropic: system messages become the top-level `system` field. `max_tokens`
   is mandatory there, so requests without it get 4096. `stop` becomes
   `stop_sequences`. OpenAI-only options with no equivalent (`stream_options`,
-  `user`, `n`, and similar) are not forwarded. Values outside Anthropic's
+  `user`, and similar) are not forwarded. Values outside Anthropic's
   ranges (for example `temperature` above 1) are rejected by Anthropic and
   passed through as a `400`.
 - Ollama: `max_tokens` becomes `options.num_predict`; `temperature`, `top_p`,
