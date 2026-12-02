@@ -141,14 +141,8 @@ async fn next_metered(
             Some(Ok(mut chunk)) => {
                 if let Some(usage) = chunk.usage {
                     st.usage = Some(usage);
-                    if !st.client_wants_usage {
-                        chunk.usage = None;
-                        let carries_delta = chunk.role.is_some()
-                            || chunk.content.is_some()
-                            || chunk.finish_reason.is_some();
-                        if !carries_delta {
-                            continue;
-                        }
+                    if !st.client_wants_usage && !strip_usage(&mut chunk) {
+                        continue;
                     }
                 }
                 return Some((Ok(chunk), st));
@@ -165,6 +159,37 @@ async fn next_metered(
             }
         }
     }
+}
+
+/// Removes the usage from `chunk`. Returns whether anything is left to send:
+/// a usage-only chunk has an empty `choices` array, which naive clients index
+/// into, so the caller must drop it entirely.
+fn strip_usage(chunk: &mut crate::types::ChatChunk) -> bool {
+    chunk.usage = None;
+    chunk.role.is_some() || chunk.content.is_some() || chunk.finish_reason.is_some()
+}
+
+/// Hides usage from a stream the client did not ask usage for.
+///
+/// Used when there is no [`UsageMeter`] to do it: some adapters (Anthropic,
+/// Ollama) always report usage as a final usage-only chunk, whatever the
+/// client asked, so without this stage clients that did not set
+/// `stream_options.include_usage` would receive an unexpected `choices: []`
+/// chunk.
+pub fn hide_usage(stream: ChatStream) -> ChatStream {
+    Box::pin(stream.filter_map(|item| async move {
+        match item {
+            Ok(mut chunk) if chunk.usage.is_some() => strip_usage(&mut chunk).then_some(Ok(chunk)),
+            other => Some(other),
+        }
+    }))
+}
+
+/// Whether the client itself set `stream_options.include_usage`.
+pub fn client_wants_usage(req: &ChatRequest) -> bool {
+    req.extra
+        .get("stream_options")
+        .is_some_and(|options| options["include_usage"] == Value::Bool(true))
 }
 
 /// Returns a copy of `req` that asks the upstream for stream usage, and
@@ -303,6 +328,44 @@ mod tests {
         let out: Vec<_> = meter.wrap_stream(chunks(), call(), false).collect().await;
         assert_eq!(out.len(), 1, "usage-only chunk must be dropped");
         assert_eq!(sink.records.lock().unwrap()[0].usage, usage());
+    }
+
+    #[tokio::test]
+    async fn hide_usage_drops_usage_only_chunks_and_strips_the_rest() {
+        let items: Vec<Result<ChatChunk, ProviderError>> = vec![
+            Ok(ChatChunk {
+                content: Some("hi".into()),
+                ..Default::default()
+            }),
+            Ok(ChatChunk {
+                finish_reason: Some("stop".into()),
+                usage: Some(usage()),
+                ..Default::default()
+            }),
+            Ok(ChatChunk {
+                usage: Some(usage()),
+                ..Default::default()
+            }),
+        ];
+        let stream: ChatStream = Box::pin(futures::stream::iter(items));
+        let out: Vec<_> = hide_usage(stream).collect().await;
+        assert_eq!(out.len(), 2, "usage-only chunk must be dropped");
+        assert!(out.iter().all(|c| c.as_ref().unwrap().usage.is_none()));
+        assert_eq!(
+            out[1].as_ref().unwrap().finish_reason.as_deref(),
+            Some("stop")
+        );
+    }
+
+    #[test]
+    fn client_wants_usage_reads_stream_options() {
+        assert!(!client_wants_usage(&request(json!({}))));
+        assert!(!client_wants_usage(&request(
+            json!({ "stream_options": { "include_usage": false } })
+        )));
+        assert!(client_wants_usage(&request(
+            json!({ "stream_options": { "include_usage": true } })
+        )));
     }
 
     #[tokio::test]

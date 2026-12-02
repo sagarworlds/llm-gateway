@@ -1755,6 +1755,89 @@ async fn ollama_serves_requests_directly_streaming_and_not() {
     assert!(sent.get("stream_options").is_none());
 }
 
+/// Parses the data events of an SSE body into chunks (without `[DONE]`).
+fn sse_chunks(body: &str) -> Vec<Value> {
+    let events = sse_data(body);
+    assert_eq!(events.last().map(String::as_str), Some("[DONE]"), "{body}");
+    events[..events.len() - 1]
+        .iter()
+        .map(|e| serde_json::from_str(e).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn translated_streams_have_no_usage_chunk_unless_asked_even_without_metering() {
+    let anthropic = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/messages"))
+        .respond_with(sse_response(ANTHROPIC_STREAM))
+        .mount(&anthropic)
+        .await;
+    let ollama = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(OLLAMA_STREAM.as_bytes().to_vec(), "application/x-ndjson"),
+        )
+        .mount(&ollama)
+        .await;
+    // No [usage] section: there is no meter to strip the usage chunk.
+    let gw = start_with_providers(
+        &[
+            anthropic_provider("anthropic", &anthropic, "\"claude-*\""),
+            ollama_provider("ollama", &ollama, "\"llama*\""),
+        ],
+        "",
+    )
+    .await;
+
+    for model in ["claude-3-5-haiku", "llama3.1"] {
+        let ask = |include_usage: bool| {
+            let mut body = json!({
+                "model": model,
+                "stream": true,
+                "messages": [{ "role": "user", "content": "Say hello" }],
+            });
+            if include_usage {
+                body["stream_options"] = json!({ "include_usage": true });
+            }
+            body
+        };
+
+        let plain = gw
+            .chat(Some(GATEWAY_KEY), ask(false))
+            .await
+            .text()
+            .await
+            .unwrap();
+        for chunk in sse_chunks(&plain) {
+            assert!(chunk.get("usage").is_none(), "{model}: {chunk}");
+            // Naive clients index choices[0]; it must always exist.
+            assert_eq!(
+                chunk["choices"].as_array().unwrap().len(),
+                1,
+                "{model}: {chunk}"
+            );
+        }
+
+        // A client that asked still gets the usage-only final chunk.
+        let asked = gw
+            .chat(Some(GATEWAY_KEY), ask(true))
+            .await
+            .text()
+            .await
+            .unwrap();
+        let chunks = sse_chunks(&asked);
+        let last = chunks.last().unwrap();
+        assert_eq!(last["choices"], json!([]), "{model}");
+        assert!(
+            last["usage"]["prompt_tokens"].as_u64().unwrap() > 0,
+            "{model}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn rules_apply_to_their_models_and_other_models_use_provider_lists() {
     let openai = MockServer::start().await;

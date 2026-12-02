@@ -13,7 +13,9 @@ use futures::StreamExt;
 use crate::caching::{CacheLookup, ResponseCaching};
 use crate::error::{GatewayError, ProviderError};
 use crate::fallback::{final_error, open_stream};
-use crate::metering::{request_stream_usage, StreamCall, UsageMeter};
+use crate::metering::{
+    client_wants_usage, hide_usage, request_stream_usage, StreamCall, UsageMeter,
+};
 use crate::redaction::RedactionStage;
 use crate::traits::{Authenticator, LlmProvider, RateLimiter, Redactor, RoutingPolicy};
 use crate::types::{
@@ -314,7 +316,7 @@ impl Gateway {
         // With metering on, ask the upstream to report usage in the final chunk.
         let (upstream_req, client_wants_usage) = match &self.meter {
             Some(_) => request_stream_usage(req),
-            None => (req.clone(), true),
+            None => (req.clone(), client_wants_usage(req)),
         };
 
         let mut failures = Vec::new();
@@ -343,6 +345,9 @@ impl Gateway {
                     started,
                 };
                 stream = meter.clone().wrap_stream(stream, call, client_wants_usage);
+            } else if !client_wants_usage {
+                // No meter to strip it, but some adapters always report usage.
+                stream = hide_usage(stream);
             }
             let stream = log_stream_errors(ctx.clone(), req.model.clone(), stream);
             return Ok((stream, provider.name().to_owned()));
