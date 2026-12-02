@@ -642,6 +642,34 @@ async fn admin_usage_requires_the_admin_key() {
 }
 
 #[tokio::test]
+async fn admin_usage_authenticates_before_parsing_the_query() {
+    let upstream = MockServer::start().await;
+    let gw = start_metered_gateway(&upstream).await;
+
+    // Regression: a malformed query used to get a plain-text 400 before the
+    // key was even checked.
+    let malformed = "?client=a&client=b";
+    for key in [None, Some("wrong"), Some(GATEWAY_KEY)] {
+        let resp = gw.admin_usage(key, malformed).await;
+        assert_eq!(resp.status(), 401, "key = {key:?}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "authentication_error");
+    }
+
+    // With the admin key the same query is a 400 in the OpenAI error shape.
+    let resp = gw.admin_usage(Some(ADMIN_KEY), malformed).await;
+    assert_eq!(resp.status(), 400);
+    let content_type = resp.headers()["content-type"].to_str().unwrap().to_owned();
+    assert!(
+        content_type.starts_with("application/json"),
+        "{content_type}"
+    );
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(body["error"]["message"].is_string());
+}
+
+#[tokio::test]
 async fn admin_usage_filters_by_client_and_time() {
     let upstream = MockServer::start().await;
     mock_metered_upstream(&upstream).await;

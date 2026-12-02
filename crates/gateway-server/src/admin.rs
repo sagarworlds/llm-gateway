@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use axum::extract::{Query, State};
-use axum::http::HeaderMap;
+use axum::http::{HeaderMap, Uri};
 use axum::routing::get;
 use axum::{Json, Router};
 use chrono::{DateTime, NaiveDate, Utc};
@@ -41,7 +41,10 @@ pub struct UsageParams {
 async fn usage_report(
     State(state): State<AdminState>,
     headers: HeaderMap,
-    Query(params): Query<UsageParams>,
+    // The raw URI, not a `Query` extractor: extractors run before the handler
+    // body, so a malformed query would be answered (as plain text) before the
+    // caller is authenticated.
+    uri: Uri,
 ) -> Result<Json<Value>, ApiError> {
     state
         .auth
@@ -51,15 +54,28 @@ async fn usage_report(
             GatewayError::from(err)
         })?;
 
-    let query = parse_query(&params).map_err(|err| {
-        tracing::warn!(error = %err, "invalid admin usage query");
-        err
-    })?;
+    let query = params_from_uri(&uri)
+        .and_then(|params| parse_query(&params))
+        .map_err(|err| {
+            tracing::warn!(error = %err, "invalid admin usage query");
+            err
+        })?;
     let totals = state.usage.totals(&query).await.map_err(|err| {
         tracing::error!(error = %err, "usage report failed");
         GatewayError::from(err)
     })?;
     Ok(Json(report_json(&totals)))
+}
+
+/// Decodes the query string of `uri` into [`UsageParams`].
+///
+/// # Errors
+/// [`GatewayError::BadRequest`] when the query string is malformed (for
+/// example a repeated key or an unknown parameter type).
+pub fn params_from_uri(uri: &Uri) -> Result<UsageParams, GatewayError> {
+    Query::<UsageParams>::try_from_uri(uri)
+        .map(|Query(params)| params)
+        .map_err(|err| GatewayError::BadRequest(format!("invalid query string: {err}")))
 }
 
 /// Validates query parameters into a [`UsageQuery`].
@@ -129,6 +145,20 @@ pub fn report_json(totals: &[UsageTotals]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_query_strings_are_bad_requests() {
+        let uri: Uri = "/admin/usage?client=a&client=b".parse().unwrap();
+        assert!(matches!(
+            params_from_uri(&uri),
+            Err(GatewayError::BadRequest(_))
+        ));
+        let ok: Uri = "/admin/usage?client=a&from=2025-01-01".parse().unwrap();
+        let params = params_from_uri(&ok).unwrap();
+        assert_eq!(params.client.as_deref(), Some("a"));
+        let none: Uri = "/admin/usage".parse().unwrap();
+        assert!(params_from_uri(&none).unwrap().client.is_none());
+    }
 
     fn params(client: &str, from: &str, to: &str) -> UsageParams {
         UsageParams {
