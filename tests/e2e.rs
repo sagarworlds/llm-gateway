@@ -1756,6 +1756,37 @@ async fn ollama_serves_requests_directly_streaming_and_not() {
 }
 
 #[tokio::test]
+async fn ollama_stream_chunks_share_one_completion_id() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(OLLAMA_STREAM.as_bytes().to_vec(), "application/x-ndjson"),
+        )
+        .mount(&upstream)
+        .await;
+    let gw = start_with_providers(&[ollama_provider("ollama", &upstream, "\"llama*\"")], "").await;
+
+    let mut body = chat_body(true);
+    body["model"] = json!("llama3.1");
+    let text = gw.chat(Some(GATEWAY_KEY), body).await.text().await.unwrap();
+
+    // The fixture's lines carry three different `created_at` values, but
+    // OpenAI clients aggregate a completion by its single id.
+    let ids: Vec<String> = sse_data(&text)
+        .iter()
+        .filter(|e| *e != "[DONE]")
+        .map(|e| {
+            let chunk: Value = serde_json::from_str(e).unwrap();
+            chunk["id"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert!(ids.len() >= 3, "{ids:?}");
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+}
+
+#[tokio::test]
 async fn rules_apply_to_their_models_and_other_models_use_provider_lists() {
     let openai = MockServer::start().await;
     let anthropic = MockServer::start().await;

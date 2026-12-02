@@ -207,6 +207,9 @@ impl WireChat {
 #[derive(Default)]
 struct OllamaFrames {
     started: bool,
+    /// Id taken from the first line. Ollama timestamps every line afresh, but
+    /// OpenAI clients treat all chunks of one completion as sharing one id.
+    id: Option<String>,
 }
 
 impl FrameParser for OllamaFrames {
@@ -222,8 +225,12 @@ impl FrameParser for OllamaFrames {
             });
         }
 
+        let id = self
+            .id
+            .get_or_insert_with(|| response_id(&line.created_at))
+            .clone();
         let base = ChatChunk {
-            id: response_id(&line.created_at),
+            id,
             model: line.model.clone(),
             ..Default::default()
         };
@@ -369,6 +376,23 @@ mod tests {
                 completion_tokens: 4
             })
         );
+    }
+
+    #[test]
+    fn every_chunk_of_a_stream_shares_the_first_lines_id() {
+        // Real Ollama stamps each line with a new `created_at`.
+        let mut p = OllamaFrames::default();
+        let mut ids = Vec::new();
+        for line in [
+            r#"{"model":"m","created_at":"t1","message":{"content":"a"},"done":false}"#,
+            r#"{"model":"m","created_at":"t2","message":{"content":"b"},"done":false}"#,
+            r#"{"model":"m","created_at":"t3","message":{"content":""},"done":true,"prompt_eval_count":1,"eval_count":1}"#,
+        ] {
+            ids.extend(p.parse(line).unwrap().chunks.into_iter().map(|c| c.id));
+        }
+        // Two content chunks, then finish and usage.
+        assert_eq!(ids.len(), 4);
+        assert!(ids.iter().all(|id| id == "ollama-t1"), "{ids:?}");
     }
 
     #[test]
