@@ -2,6 +2,7 @@
 
 use gateway_core::{RedactionMap, Redactor};
 use regex::Regex;
+use std::ops::Range;
 use thiserror::Error;
 
 /// Names accepted in `[redaction] patterns`.
@@ -36,13 +37,14 @@ pub enum RedactorError {
     MatchesEmpty { name: String },
 }
 
-/// Extra check applied to a regex match before it is masked.
-type Validator = fn(&str) -> bool;
+/// Narrows a regex match to the byte ranges (relative to the match) that
+/// should actually be masked. An empty result means "mask nothing".
+type Refiner = fn(&str) -> Vec<Range<usize>>;
 
 struct Pattern {
     label: String,
     regex: Regex,
-    validator: Option<Validator>,
+    refiner: Option<Refiner>,
 }
 
 /// Masks values matched by a set of regexes.
@@ -89,14 +91,15 @@ impl RegexRedactor {
         let mut hits: Vec<Hit> = Vec::new();
         for (index, pattern) in self.patterns.iter().enumerate() {
             for m in pattern.regex.find_iter(text) {
-                let valid = pattern.validator.is_none_or(|check| check(m.as_str()));
-                if valid {
-                    hits.push(Hit {
-                        start: m.start(),
-                        end: m.end(),
-                        pattern: index,
-                    });
-                }
+                let spans = match pattern.refiner {
+                    Some(refine) => refine(m.as_str()),
+                    None => std::iter::once(0..m.len()).collect(),
+                };
+                hits.extend(spans.into_iter().map(|span| Hit {
+                    start: m.start() + span.start,
+                    end: m.start() + span.end,
+                    pattern: index,
+                }));
             }
         }
         // Earliest first; at the same start the longest, then config order.
@@ -133,9 +136,9 @@ impl Redactor for RegexRedactor {
 }
 
 fn builtin_pattern(name: &str) -> Result<Pattern, RedactorError> {
-    // (label, regex, validator). The regexes are constants, so a failure to
+    // (label, regex, refiner). The regexes are constants, so a failure to
     // compile is a programming error caught by the unit tests.
-    let (label, source, validator): (&str, &str, Option<Validator>) = match name {
+    let (label, source, refiner): (&str, &str, Option<Refiner>) = match name {
         "email" => (
             "EMAIL",
             r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}",
@@ -150,12 +153,15 @@ fn builtin_pattern(name: &str) -> Result<Pattern, RedactorError> {
             r"\+[1-9]\d{0,2}[-.\s]?(?:\(\d{1,4}\)[-.\s]?)?\d{2,4}(?:[-.\s]?\d{2,4}){1,3}\b",
             None,
         ),
-        // 13-19 digits, optionally grouped by spaces or dashes; confirmed with
-        // the Luhn checksum so ordinary long numbers are left alone.
+        // Any run of digits optionally grouped by single spaces or dashes. The
+        // run is deliberately unbounded: `card_spans` picks the 13-19 digit
+        // spans inside it that pass the Luhn checksum, so a card sitting next
+        // to a quantity, year or id is still found while ordinary long numbers
+        // are left alone.
         "credit_card" => (
             "CREDIT_CARD",
-            r"\b(?:\d[ -]?){12,18}\d\b",
-            Some(is_luhn_card_number as Validator),
+            r"\b\d(?:[ -]?\d)*\b",
+            Some(card_spans as Refiner),
         ),
         // Indian PAN: 5 letters, 4 digits, 1 letter.
         "pan_in" => ("PAN", r"\b[A-Z]{5}\d{4}[A-Z]\b", None),
@@ -172,7 +178,7 @@ fn builtin_pattern(name: &str) -> Result<Pattern, RedactorError> {
     Ok(Pattern {
         label: label.to_owned(),
         regex,
-        validator,
+        refiner,
     })
 }
 
@@ -194,7 +200,7 @@ fn custom_pattern(custom: &CustomPattern) -> Result<Pattern, RedactorError> {
     Ok(Pattern {
         label: custom.name.clone(),
         regex,
-        validator: None,
+        refiner: None,
     })
 }
 
@@ -204,6 +210,61 @@ fn is_valid_label(label: &str) -> bool {
     label.len() <= MAX_LABEL_LEN
         && chars.next().is_some_and(|c| c.is_ascii_uppercase())
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Finds the card numbers inside a run of digit groups.
+///
+/// The run is split into groups at the separators; a card is a sequence of
+/// whole groups holding 13-19 digits that passes Luhn. Scanning from the
+/// left and preferring the longest span at each start keeps the result
+/// deterministic and non-overlapping; aligning to group boundaries stops a
+/// neighbouring number from being split mid-group. Cost is linear in the
+/// number of groups because a span never needs more than 19 digits.
+///
+/// Returns byte ranges relative to `run`.
+fn card_spans(run: &str) -> Vec<Range<usize>> {
+    // (start, end, digit count) of every maximal digit group.
+    let mut groups: Vec<(usize, usize, usize)> = Vec::new();
+    for (index, c) in run.char_indices() {
+        if c.is_ascii_digit() {
+            match groups.last_mut() {
+                Some(group) if group.1 == index => {
+                    group.1 = index + 1;
+                    group.2 += 1;
+                }
+                _ => groups.push((index, index + 1, 1)),
+            }
+        }
+    }
+
+    let mut spans = Vec::new();
+    let mut first = 0;
+    while first < groups.len() {
+        // Every candidate end for this start, longest (most groups) first.
+        let mut digits = 0;
+        let mut ends = Vec::new();
+        for (offset, group) in groups[first..].iter().enumerate() {
+            digits += group.2;
+            if digits > 19 {
+                break;
+            }
+            if digits >= 13 {
+                ends.push(first + offset);
+            }
+        }
+        let found = ends
+            .into_iter()
+            .rev()
+            .find(|&last| is_luhn_card_number(&run[groups[first].0..groups[last].1]));
+        match found {
+            Some(last) => {
+                spans.push(groups[first].0..groups[last].1);
+                first = last + 1;
+            }
+            None => first += 1,
+        }
+    }
+    spans
 }
 
 /// Whether `candidate` (digits with optional spaces/dashes) is a plausible
@@ -317,6 +378,31 @@ mod tests {
         assert_eq!(masked("card 4111111111111111"), "card <CREDIT_CARD_1>");
         // Same shape, failing checksum: just a number.
         assert_eq!(masked("ref 4111 1111 1111 1112"), "ref 4111 1111 1111 1112");
+    }
+
+    #[test]
+    fn masks_a_card_number_that_touches_other_digit_groups() {
+        // Regression: the digit run used to be validated as one blob, so any
+        // neighbouring number made Luhn fail and the card went out in clear.
+        for (text, expected) in [
+            ("pay 4111111111111111 99", "pay <CREDIT_CARD_1> 99"),
+            ("order 12 4111111111111111", "order 12 <CREDIT_CARD_1>"),
+            ("x 4111-1111-1111-1111-12", "x <CREDIT_CARD_1>-12"),
+            (
+                "4111111111111111 4111111111111111",
+                "<CREDIT_CARD_1> <CREDIT_CARD_1>",
+            ),
+        ] {
+            let out = masked(text);
+            assert!(!out.contains("4111"), "{text} => {out}");
+            assert_eq!(out, expected, "{text}");
+        }
+    }
+
+    #[test]
+    fn adjacent_digits_do_not_create_card_false_positives() {
+        // Neither group is a card, and the 16 digits together fail Luhn.
+        assert_eq!(masked("ids 1234 5678 9012 3456"), "ids 1234 5678 9012 3456");
     }
 
     #[test]
