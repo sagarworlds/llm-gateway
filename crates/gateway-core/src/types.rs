@@ -3,7 +3,7 @@
 //! The OpenAI wire format is the external contract; adapters translate to and
 //! from these types.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::pin::Pin;
 
 use futures::Stream;
@@ -70,6 +70,9 @@ pub struct RedactionMap {
     placeholders: HashMap<String, String>,
     /// Next number to hand out, per label (`EMAIL`, `PHONE`, ...).
     counters: HashMap<String, u32>,
+    /// Placeholder-shaped text the user wrote themselves. Never issued, so a
+    /// literal `<EMAIL_1>` in the request cannot be mistaken for ours.
+    reserved: HashSet<String>,
 }
 
 impl RedactionMap {
@@ -81,13 +84,41 @@ impl RedactionMap {
             return existing.clone();
         }
         let counter = self.counters.entry(label.to_owned()).or_insert(0);
-        *counter += 1;
-        let placeholder = format!("<{label}_{counter}>");
+        let placeholder = loop {
+            *counter += 1;
+            let candidate = format!("<{label}_{counter}>");
+            // Skip numbers the user's own text already uses.
+            if !self.reserved.contains(&candidate) {
+                break candidate;
+            }
+        };
         self.originals
             .insert(placeholder.clone(), original.to_owned());
         self.placeholders
             .insert(original.to_owned(), placeholder.clone());
         placeholder
+    }
+
+    /// Marks every placeholder-shaped token (`<` + `A-Z0-9_` + `>`) in the
+    /// user's own `text` as taken, so [`placeholder_for`](Self::placeholder_for)
+    /// never issues it. Without this, restoring the response would rewrite the
+    /// user's literal text into an unrelated redacted value.
+    ///
+    /// Call it for the whole request before redacting any part of it.
+    pub fn reserve(&mut self, text: &str) {
+        let mut rest = text;
+        while let Some(open) = rest.find('<') {
+            let tail = &rest[open + 1..];
+            let body_len = tail
+                .find(|c: char| !(c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                .unwrap_or(tail.len());
+            if body_len > 0 && tail[body_len..].starts_with('>') {
+                self.reserved.insert(format!("<{}>", &tail[..body_len]));
+            }
+            // Rescan right after this `<` so overlapping text like `<<A_1>`
+            // is still seen.
+            rest = tail;
+        }
     }
 
     /// Whether nothing was redacted.
@@ -239,6 +270,19 @@ mod tests {
         assert_eq!(map.placeholder_for("EMAIL", "a@x.com"), "<EMAIL_1>");
         assert_eq!(map.placeholder_for("OTHER", "a@x.com"), "<EMAIL_1>");
         assert_eq!(map.len(), 3);
+    }
+
+    #[test]
+    fn issued_placeholders_skip_reserved_literal_text() {
+        let mut map = RedactionMap::default();
+        map.reserve("template <EMAIL_1> and <EMAIL_2>, <PHONE_9>, <b>, <EMAIL_x>");
+        assert_eq!(map.placeholder_for("EMAIL", "a@x.com"), "<EMAIL_3>");
+        assert_eq!(map.placeholder_for("PHONE", "9876543210"), "<PHONE_1>");
+        // The user's own text is never rewritten.
+        assert_eq!(
+            map.restore("<EMAIL_1> <EMAIL_2> <EMAIL_3>"),
+            "<EMAIL_1> <EMAIL_2> a@x.com"
+        );
     }
 
     #[test]

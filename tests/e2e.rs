@@ -1138,6 +1138,30 @@ async fn text_without_sensitive_values_passes_through_unchanged() {
 }
 
 #[tokio::test]
+async fn literal_placeholder_text_in_the_request_is_not_rewritten_in_the_reply() {
+    let upstream = MockServer::start().await;
+    mock_echo_upstream(&upstream).await;
+    let gw = start_gateway_with(&upstream, REDACTION_CONFIG, vec![]).await;
+
+    let mut body = chat_body(false);
+    body["messages"][0]["content"] = json!(format!("Email <EMAIL_1> and {OTHER_EMAIL}"));
+    let resp = gw.chat(Some(GATEWAY_KEY), body).await;
+    let reply: Value = resp.json().await.unwrap();
+
+    // The real address got a fresh number; the user's literal stays as written.
+    let sent = upstream_bodies(&upstream).await;
+    let request: Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(
+        request["messages"][0]["content"],
+        "Email <EMAIL_1> and <EMAIL_2>"
+    );
+    assert_eq!(
+        reply["choices"][0]["message"]["content"],
+        format!("echo: Email <EMAIL_1> and {OTHER_EMAIL}")
+    );
+}
+
+#[tokio::test]
 async fn a_card_number_next_to_other_digits_never_reaches_the_upstream() {
     let upstream = MockServer::start().await;
     mock_echo_upstream(&upstream).await;
