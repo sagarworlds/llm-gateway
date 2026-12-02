@@ -27,6 +27,11 @@ impl RedactionStage {
     pub fn redact_request(&self, req: &ChatRequest) -> (ChatRequest, RedactionMap) {
         let mut map = RedactionMap::default();
         let mut masked = req.clone();
+        // Reserve before masking anything: a literal `<EMAIL_1>` in a later
+        // message must not collide with a placeholder issued for an earlier one.
+        for message in &masked.messages {
+            map.reserve(&message.content);
+        }
         for message in &mut masked.messages {
             message.content = self.redactor.redact(&message.content, &mut map);
         }
@@ -254,6 +259,19 @@ mod tests {
         let mut out: String = pieces.iter().map(|p| r.push(p)).collect();
         out.push_str(&r.finish());
         out
+    }
+
+    #[test]
+    fn literal_placeholder_text_is_not_confused_with_issued_ones() {
+        // The literal `<EMAIL_1>` sits in a LATER message than the secret, so
+        // reserving must look at the whole request before masking anything.
+        let (masked, map) = stage().redact_request(&request(&["secret@x.com", "keep <EMAIL_1>"]));
+        assert_eq!(masked.messages[0].content, "<EMAIL_2>");
+        assert_eq!(masked.messages[1].content, "keep <EMAIL_1>");
+        assert_eq!(
+            map.restore("<EMAIL_1> and <EMAIL_2>"),
+            "<EMAIL_1> and secret@x.com"
+        );
     }
 
     #[test]
