@@ -1,4 +1,4 @@
-//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter), Phase 3 (response cache) and Phase 4 (rate limiter) Phase 5 (PII redaction) and Phase 6 (more providers, fallback).
+//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter), Phase 3 (response cache) and Phase 4 (rate limiter) Phase 5 (PII redaction) and Phase 6 (more providers, fallback) and Phase 7 (hardening).
 //!
 //! Each test starts the real `gateway-server` binary (so config loading and
 //! the composition root are exercised) against a wiremock "OpenAI" upstream.
@@ -1882,4 +1882,525 @@ async fn invalid_provider_and_routing_config_stops_startup_with_a_clear_message(
             "expected `{expected}` in: {stderr}"
         );
     }
+}
+
+// ---- Phase 7: hardening ------------------------------------------------------
+
+/// `[server]` plus the `test-client` client, with extra `[server]` settings.
+fn gateway_header_with(listen: &str, server_extra: &str) -> String {
+    format!(
+        "[server]\nlisten = \"{listen}\"\n{server_extra}\n\n\
+         [[clients]]\nid = \"test-client\"\napi_key_env = \"GW_TEST_KEY\"\n"
+    )
+}
+
+/// A gateway process whose output is captured, for tests that inspect logs or
+/// signal the process.
+struct CapturedGateway {
+    child: Child,
+    base: String,
+    config_path: PathBuf,
+}
+
+impl Drop for CapturedGateway {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.config_path);
+    }
+}
+
+async fn spawn_captured(
+    make_config: impl FnOnce(&str) -> String,
+    rust_log: &str,
+) -> CapturedGateway {
+    let listen = format!("127.0.0.1:{}", free_port());
+    let config_path = write_config_text(&make_config(&listen));
+    let child = gateway_command(&config_path)
+        .env("RUST_LOG", rust_log)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn gateway binary");
+    let gw = CapturedGateway {
+        child,
+        base: format!("http://{listen}"),
+        config_path,
+    };
+    let http = reqwest::Client::new();
+    for _ in 0..100 {
+        if http.get(format!("{}/health", gw.base)).send().await.is_ok() {
+            return gw;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("gateway did not become healthy within 10s");
+}
+
+impl CapturedGateway {
+    fn sigterm(&self) {
+        let pid = self.child.id().expect("gateway is running");
+        let status = std::process::Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success());
+    }
+
+    /// Waits for the process to exit on its own and returns its status and
+    /// everything it logged.
+    async fn finish(self, within: Duration) -> (std::process::ExitStatus, String) {
+        let mut this = self;
+        let child = std::mem::replace(&mut this.child, dummy_child());
+        let output = tokio::time::timeout(within, child.wait_with_output())
+            .await
+            .expect("gateway did not exit in time")
+            .expect("collect output");
+        let logs = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.status, logs)
+    }
+
+    /// Stops the process now and returns what it logged.
+    async fn kill(mut self) -> String {
+        self.child.kill().await.expect("stop gateway");
+        let child = std::mem::replace(&mut self.child, dummy_child());
+        let output = child.wait_with_output().await.expect("collect output");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    }
+}
+
+/// A placeholder so a `CapturedGateway` can give up its real child.
+fn dummy_child() -> Child {
+    Command::new("true").spawn().expect("spawn `true`")
+}
+
+fn json_lines(logs: &str) -> Vec<Value> {
+    logs.lines()
+        .map(|line| serde_json::from_str(line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}")))
+        .collect()
+}
+
+fn find_log<'a>(lines: &'a [Value], message: &str) -> Option<&'a Value> {
+    lines.iter().find(|l| l["message"] == message)
+}
+
+fn delayed(body: &str, secs: u64) -> ResponseTemplate {
+    json_response(body).set_delay(Duration::from_secs(secs))
+}
+
+#[tokio::test]
+async fn every_response_carries_a_request_id_and_good_client_ids_are_kept() {
+    let upstream = MockServer::start().await;
+    let gw = start_gateway(&upstream).await;
+    let health = format!("{}/health", gw.base);
+
+    let generated = gw.http.get(&health).send().await.unwrap();
+    let generated = generated.headers()["x-request-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(generated.len(), 36, "a generated UUID: {generated}");
+
+    let kept = gw
+        .http
+        .get(&health)
+        .header("x-request-id", "trace-me_1.2")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(kept.headers()["x-request-id"], "trace-me_1.2");
+
+    // An unsafe id is replaced, not echoed.
+    let replaced = gw
+        .http
+        .get(&health)
+        .header("x-request-id", "has space")
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(replaced.headers()["x-request-id"], "has space");
+
+    // Errors carry one too.
+    let unauthorized = gw.chat(None, chat_body(false)).await;
+    assert_eq!(unauthorized.status(), 401);
+    assert!(unauthorized.headers().contains_key("x-request-id"));
+}
+
+#[tokio::test]
+async fn logs_are_json_and_every_request_line_carries_the_request_id() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = spawn_captured(
+        |listen| {
+            format!(
+                "{}{}",
+                gateway_header(listen),
+                openai_provider("openai", &upstream, "\"gpt-*\"")
+            )
+        },
+        "info",
+    )
+    .await;
+    let http = reqwest::Client::new();
+    let chat = |model: &'static str, id: &'static str| {
+        let http = http.clone();
+        let url = format!("{}/v1/chat/completions", gw.base);
+        async move {
+            let mut body = chat_body(false);
+            body["model"] = json!(model);
+            http.post(url)
+                .bearer_auth(GATEWAY_KEY)
+                .header("x-request-id", id)
+                .json(&body)
+                .send()
+                .await
+                .unwrap()
+        }
+    };
+
+    assert_eq!(chat("gpt-4o-mini", "ok-request-1").await.status(), 200);
+    assert_eq!(
+        chat("no-such-model", "rejected-request-2").await.status(),
+        404
+    );
+
+    let logs = gw.kill().await;
+    let lines = json_lines(&logs);
+
+    // Access log for the successful request: status, latency, client, id.
+    let done = lines
+        .iter()
+        .find(|l| l["message"] == "request completed" && l["span"]["request_id"] == "ok-request-1")
+        .expect("access log line");
+    assert_eq!(done["status"], 200);
+    assert_eq!(done["path"], "/v1/chat/completions");
+    assert_eq!(done["method"], "POST");
+    assert!(done["latency_ms"].is_u64(), "{done}");
+    assert_eq!(done["span"]["client"], "test-client");
+
+    // A warning raised deep in the pipeline carries the same id through the span.
+    let rejected = lines
+        .iter()
+        .find(|l| {
+            l["message"] == "request rejected" && l["span"]["request_id"] == "rejected-request-2"
+        })
+        .expect("pipeline warning for the rejected request");
+    assert_eq!(rejected["level"], "WARN");
+    assert_eq!(rejected["span"]["client"], "test-client");
+
+    // Health checks stay out of the info log.
+    assert!(lines.iter().all(|l| l["path"] != "/health"));
+    assert!(find_log(&lines, "gateway started").is_some());
+}
+
+#[tokio::test]
+async fn text_log_format_is_available_for_development() {
+    let upstream = MockServer::start().await;
+    let gw = spawn_captured(
+        |listen| {
+            format!(
+                "{}{}",
+                gateway_header_with(listen, "log_format = \"text\""),
+                openai_provider("openai", &upstream, "\"gpt-*\"")
+            )
+        },
+        "info",
+    )
+    .await;
+    reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", gw.base))
+        .json(&chat_body(false))
+        .send()
+        .await
+        .unwrap();
+
+    let logs = gw.kill().await;
+    assert!(logs.contains("request completed"), "{logs}");
+    assert!(
+        logs.lines().all(|l| !l.trim_start().starts_with('{')),
+        "text format must not emit JSON: {logs}"
+    );
+}
+
+const SMALL_BODY_LIMIT: &str = "max_body_bytes = 1024";
+
+async fn limited_body_gateway(upstream: &MockServer) -> TestGateway {
+    start_gateway_text(
+        |listen| {
+            format!(
+                "{}{}",
+                gateway_header_with(listen, SMALL_BODY_LIMIT),
+                openai_provider("openai", upstream, "\"gpt-*\"")
+            )
+        },
+        vec![],
+    )
+    .await
+}
+
+fn big_body() -> Value {
+    let mut body = chat_body(false);
+    body["messages"][0]["content"] = json!("x".repeat(2048));
+    body
+}
+
+#[tokio::test]
+async fn oversized_bodies_get_413_in_the_openai_error_shape() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = limited_body_gateway(&upstream).await;
+
+    // Declared Content-Length over the limit: refused up front.
+    let declared = gw.chat(Some(GATEWAY_KEY), big_body()).await;
+    assert_eq!(declared.status(), 413);
+    let body: Value = declared.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    assert!(body["error"]["message"].as_str().unwrap().contains("1024"));
+
+    // Chunked upload (no Content-Length): cut off while reading.
+    let payload = serde_json::to_vec(&big_body()).unwrap();
+    let pieces: Vec<Result<Vec<u8>, std::io::Error>> =
+        payload.chunks(256).map(|c| Ok(c.to_vec())).collect();
+    let chunked = gw
+        .http
+        .post(format!("{}/v1/chat/completions", gw.base))
+        .bearer_auth(GATEWAY_KEY)
+        .header("content-type", "application/json")
+        .body(reqwest::Body::wrap_stream(futures::stream::iter(pieces)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chunked.status(), 413);
+
+    assert_eq!(
+        upstream_calls(&upstream).await,
+        0,
+        "nothing oversized reaches a provider"
+    );
+}
+
+#[tokio::test]
+async fn bodies_within_the_limit_still_work_and_auth_comes_before_the_size_check() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = limited_body_gateway(&upstream).await;
+
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        200
+    );
+    // An unauthenticated caller learns nothing about limits and costs nothing to read.
+    assert_eq!(gw.chat(Some("wrong-key"), big_body()).await.status(), 401);
+    assert_eq!(gw.chat(None, big_body()).await.status(), 401);
+}
+
+#[tokio::test]
+async fn requests_that_take_too_long_get_504() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, delayed(COMPLETION, 3)).await;
+    let gw = start_gateway_text(
+        |listen| {
+            format!(
+                "{}{}",
+                gateway_header_with(listen, "request_timeout_secs = 1"),
+                openai_provider("openai", &upstream, "\"gpt-*\"")
+            )
+        },
+        vec![],
+    )
+    .await;
+
+    let started = std::time::Instant::now();
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(resp.status(), 504);
+    assert!(resp.headers().contains_key("x-request-id"));
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "timeout_error");
+    assert!(
+        elapsed < Duration::from_millis(2500),
+        "cut off by the 1s limit, not the 3s upstream: {elapsed:?}"
+    );
+    // The gateway is still healthy afterwards.
+    let health = gw
+        .http
+        .get(format!("{}/health", gw.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(health.status(), 200);
+}
+
+/// An upstream that starts an SSE response, sends one chunk, then goes silent.
+async fn stalling_stream_upstream() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            tokio::spawn(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                let mut request = vec![0u8; 8192];
+                let _ = socket.read(&mut request).await;
+                let event = format!(
+                    "data: {}\n\n",
+                    json!({
+                        "id": "c", "object": "chat.completion.chunk", "created": 1,
+                        "model": "gpt-4o-mini",
+                        "choices": [{ "index": 0, "delta": { "role": "assistant", "content": "Hi" },
+                                      "finish_reason": null }],
+                    })
+                );
+                let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\
+                            transfer-encoding: chunked\r\n\r\n";
+                let chunk = format!("{:x}\r\n{event}\r\n", event.len());
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(chunk.as_bytes()).await;
+                // ...and then nothing, until the test is over.
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            });
+        }
+    });
+    format!("http://{addr}")
+}
+
+#[tokio::test]
+async fn a_stalled_stream_is_cut_off_with_an_error_event() {
+    let upstream = stalling_stream_upstream().await;
+    let gw = start_gateway_text(
+        |listen| {
+            format!(
+                "{}\n[[providers]]\nname = \"openai\"\nkind = \"openai\"\n\
+                 base_url = \"{upstream}/v1\"\napi_key_env = \"GW_TEST_UPSTREAM_KEY\"\n\
+                 models = [\"gpt-*\"]\ntimeout_secs = 30\n",
+                gateway_header_with(listen, "stream_idle_timeout_secs = 1")
+            )
+        },
+        vec![],
+    )
+    .await;
+
+    let started = std::time::Instant::now();
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(true)).await;
+    assert_eq!(resp.status(), 200);
+    let body = resp.text().await.unwrap();
+    let elapsed = started.elapsed();
+
+    let events = sse_data(&body);
+    let first: Value = serde_json::from_str(&events[0]).unwrap();
+    assert_eq!(first["choices"][0]["delta"]["content"], "Hi");
+    let last: Value = serde_json::from_str(events.last().unwrap()).unwrap();
+    assert_eq!(last["error"]["type"], "timeout_error");
+    assert!(!events.iter().any(|e| e == "[DONE]"), "{events:?}");
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
+}
+
+#[tokio::test]
+async fn sigterm_lets_in_flight_requests_finish_then_exits_cleanly() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, delayed(COMPLETION, 2)).await;
+    let gw = spawn_captured(
+        |listen| {
+            format!(
+                "{}{}",
+                gateway_header(listen),
+                openai_provider("openai", &upstream, "\"gpt-*\"")
+            )
+        },
+        "info",
+    )
+    .await;
+
+    // A request that is still waiting on the (slow) upstream when SIGTERM lands.
+    let url = format!("{}/v1/chat/completions", gw.base);
+    let in_flight = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(url)
+            .bearer_auth(GATEWAY_KEY)
+            .json(&chat_body(false))
+            .send()
+            .await
+            .map(|r| r.status())
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    gw.sigterm();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    // The listener is closed: new connections are refused while it drains.
+    let fresh = reqwest::Client::new()
+        .get(format!("{}/health", gw.base))
+        .send()
+        .await;
+    assert!(
+        fresh.is_err(),
+        "new connections must be refused during shutdown"
+    );
+
+    // The request that was already running completes normally.
+    let status = in_flight
+        .await
+        .unwrap()
+        .expect("in-flight request must finish");
+    assert_eq!(status, 200);
+
+    let (exit, logs) = gw.finish(Duration::from_secs(8)).await;
+    assert!(exit.success(), "{exit:?}");
+    let lines = json_lines(&logs);
+    assert!(find_log(
+        &lines,
+        "shutdown signal received; draining in-flight requests"
+    )
+    .is_some());
+    assert!(find_log(&lines, "shutdown complete").is_some());
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_forever_for_stuck_requests() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, delayed(COMPLETION, 4)).await;
+    let gw = spawn_captured(
+        |listen| {
+            format!(
+                "{}{}",
+                gateway_header_with(listen, "shutdown_timeout_secs = 1"),
+                openai_provider("openai", &upstream, "\"gpt-*\"")
+            )
+        },
+        "info",
+    )
+    .await;
+
+    let url = format!("{}/v1/chat/completions", gw.base);
+    let stuck = tokio::spawn(async move {
+        reqwest::Client::new()
+            .post(url)
+            .bearer_auth(GATEWAY_KEY)
+            .json(&chat_body(false))
+            .send()
+            .await
+            .map(|r| r.status())
+    });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let signalled = std::time::Instant::now();
+    gw.sigterm();
+
+    // Exits after the 1s grace period, well before the upstream's 4s answer.
+    let (exit, logs) = gw.finish(Duration::from_secs(3)).await;
+    assert!(exit.success(), "{exit:?}");
+    assert!(signalled.elapsed() < Duration::from_millis(3500));
+    assert!(logs.contains("grace period elapsed"), "{logs}");
+
+    // The stuck request was dropped, not answered.
+    let outcome = stuck.await.unwrap();
+    let answered_ok = matches!(&outcome, Ok(status) if *status == 200);
+    assert!(!answered_ok, "{outcome:?}");
 }

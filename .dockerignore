@@ -1,0 +1,12 @@
+# Keep the build context small and free of local state or secrets.
+target
+.git
+.github
+docs
+*.md
+*.db
+*.db-shm
+*.db-wal
+config.toml
+.env
+.env.*

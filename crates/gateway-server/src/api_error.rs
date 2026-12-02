@@ -63,6 +63,18 @@ pub fn error_parts(err: &GatewayError) -> ErrorParts {
             None,
         ),
         GatewayError::ProviderRejected(err) => rejection_parts(err),
+        GatewayError::Timeout => (
+            StatusCode::GATEWAY_TIMEOUT,
+            "timeout_error",
+            "The request timed out.".to_owned(),
+            None,
+        ),
+        GatewayError::PayloadTooLarge { limit_bytes } => (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "invalid_request_error",
+            format!("Request body is larger than the {limit_bytes}-byte limit."),
+            None,
+        ),
         GatewayError::Internal(_) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             "internal_error",
@@ -173,6 +185,12 @@ mod tests {
                 "upstream_error",
             ),
             (GatewayError::Internal("boom".into()), 500, "internal_error"),
+            (GatewayError::Timeout, 504, "timeout_error"),
+            (
+                GatewayError::PayloadTooLarge { limit_bytes: 10 },
+                413,
+                "invalid_request_error",
+            ),
         ];
         for (err, status, error_type) in cases {
             let parts = error_parts(&err);

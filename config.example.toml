@@ -4,6 +4,12 @@
 
 [server]
 listen = "0.0.0.0:8080"
+# Everything below is optional; the values shown are the defaults.
+max_body_bytes = 4194304        # 4 MiB; bigger requests get 413
+request_timeout_secs = 120      # up to the first response byte; then 504
+stream_idle_timeout_secs = 60   # a stream silent for this long is cut off
+shutdown_timeout_secs = 30      # how long SIGTERM waits for in-flight requests
+log_format = "json"             # or "text" for development
 
 # One entry per application allowed to call the gateway.
 [[clients]]

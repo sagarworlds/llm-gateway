@@ -64,6 +64,12 @@ pub enum GatewayError {
     /// spec §6 table so the client sees the provider's actual complaint.
     #[error("request rejected by provider: {0}")]
     ProviderRejected(ProviderError),
+    /// The request took longer than the gateway's overall limit.
+    #[error("request timed out")]
+    Timeout,
+    /// The request body exceeded the configured size limit.
+    #[error("request body exceeds {limit_bytes} bytes")]
+    PayloadTooLarge { limit_bytes: usize },
     #[error("internal error: {0}")]
     Internal(String),
 }

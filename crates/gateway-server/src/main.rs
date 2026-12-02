@@ -18,8 +18,8 @@ use gateway_providers::{
     AnthropicProvider, AnthropicSettings, OllamaProvider, OllamaSettings, OpenAiProvider,
     OpenAiSettings,
 };
-use gateway_server::config::{self, ProviderKind, ResolvedConfig};
-use gateway_server::AdminState;
+use gateway_server::config::{self, LogFormat, ProviderKind, ResolvedConfig};
+use gateway_server::{AdminState, HttpSettings};
 use tracing_subscriber::EnvFilter;
 
 /// Connect timeout for upstream connections; per-call timeouts are per provider.
@@ -27,10 +27,6 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
-        .init();
-
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
@@ -44,18 +40,113 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), String> {
     let path = config_path();
     let config = config::load(&path, &|var| std::env::var(var).ok()).map_err(|e| e.to_string())?;
+    // After config loading, because the log format is configured; config
+    // errors above go to stderr as plain text.
+    init_logging(config.log_format);
 
     let (gateway, admin) = build_gateway(&config).await?;
-    let app = gateway_server::router(Arc::new(gateway), admin);
+    let settings = HttpSettings {
+        max_body_bytes: config.max_body_bytes,
+        request_timeout: config.request_timeout,
+        stream_idle_timeout: config.stream_idle_timeout,
+    };
+    let app = gateway_server::router(Arc::new(gateway), admin, settings);
 
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
         .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
     tracing::info!(listen = %config.listen, config = %path.display(), "gateway started");
 
-    axum::serve(listener, app)
-        .await
-        .map_err(|e| format!("server error: {e}"))
+    serve_until_shutdown(listener, app, config.shutdown_timeout).await
+}
+
+/// Installs the global logger: JSON lines by default, text for development.
+/// `RUST_LOG` overrides the level (default `info`).
+fn init_logging(format: LogFormat) {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
+    match format {
+        // Event fields sit at the top level next to `message`; the enclosing
+        // request span (with `request_id` and `client`) is added as `span`.
+        LogFormat::Json => tracing_subscriber::fmt()
+            .json()
+            .flatten_event(true)
+            .with_env_filter(filter)
+            .init(),
+        LogFormat::Text => tracing_subscriber::fmt().with_env_filter(filter).init(),
+    }
+}
+
+/// Serves until SIGINT/SIGTERM, then shuts down gracefully: no new
+/// connections are accepted and in-flight requests (streams included) get
+/// `grace` to finish. Whatever is still running after that is dropped, so a
+/// stuck request can never block a deploy.
+async fn serve_until_shutdown(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    grace: Duration,
+) -> Result<(), String> {
+    let (signalled_tx, mut drain_rx) = tokio::sync::watch::channel(false);
+    let mut grace_rx = signalled_tx.subscribe();
+    tokio::spawn(async move {
+        shutdown_signal().await;
+        tracing::info!(
+            grace_secs = grace.as_secs(),
+            "shutdown signal received; draining in-flight requests"
+        );
+        // Nobody listening just means the server already stopped.
+        let _ = signalled_tx.send(true);
+    });
+
+    let server = axum::serve(listener, app).with_graceful_shutdown(async move {
+        let _ = drain_rx.wait_for(|signalled| *signalled).await;
+    });
+    let grace_expired = async move {
+        let _ = grace_rx.wait_for(|signalled| *signalled).await;
+        tokio::time::sleep(grace).await;
+    };
+
+    tokio::select! {
+        result = std::future::IntoFuture::into_future(server) => {
+            result.map_err(|e| format!("server error: {e}"))?;
+            tracing::info!("shutdown complete");
+        }
+        () = grace_expired => {
+            tracing::warn!(
+                grace_secs = grace.as_secs(),
+                "grace period elapsed with requests still running; closing them"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Resolves on Ctrl-C or, on Unix, SIGTERM (what container runtimes send).
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(e) = tokio::signal::ctrl_c().await {
+            tracing::error!(error = %e, "cannot listen for Ctrl-C");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            Ok(mut stream) => {
+                stream.recv().await;
+            }
+            Err(e) => {
+                tracing::error!(error = %e, "cannot listen for SIGTERM");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        () = ctrl_c => {}
+        () = terminate => {}
+    }
 }
 
 /// Config path: first CLI argument, else `GATEWAY_CONFIG`, else `config.toml`.
