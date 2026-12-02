@@ -59,6 +59,11 @@ pub enum GatewayError {
     NoProviderForModel(String),
     #[error("all providers failed")]
     AllProvidersFailed(Vec<ProviderError>),
+    /// The preferred provider refused the request itself (a non-retryable
+    /// error such as HTTP 400) and no fallback was attempted. Extends the
+    /// spec §6 table so the client sees the provider's actual complaint.
+    #[error("request rejected by provider: {0}")]
+    ProviderRejected(ProviderError),
     #[error("internal error: {0}")]
     Internal(String),
 }

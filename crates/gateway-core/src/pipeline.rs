@@ -12,6 +12,7 @@ use futures::StreamExt;
 
 use crate::caching::{CacheLookup, ResponseCaching};
 use crate::error::{GatewayError, ProviderError};
+use crate::fallback::{final_error, open_stream};
 use crate::metering::{request_stream_usage, StreamCall, UsageMeter};
 use crate::redaction::RedactionStage;
 use crate::traits::{Authenticator, LlmProvider, RateLimiter, Redactor, RoutingPolicy};
@@ -37,6 +38,9 @@ pub enum GatewayOutput {
 /// A pipeline result plus what the HTTP layer needs to describe it.
 pub struct GatewayReply {
     pub output: GatewayOutput,
+    /// Name of the provider that produced the response (for a cache hit, the
+    /// provider that originally produced it).
+    pub provider: String,
     /// `None` when the cache stage is disabled.
     pub cache: Option<CacheStatus>,
 }
@@ -170,6 +174,7 @@ impl Gateway {
                             .await;
                     }
                     return Ok(GatewayReply {
+                        provider: resp.provider.clone(),
                         output: GatewayOutput::Complete(resp),
                         cache: Some(CacheStatus::Hit),
                     });
@@ -178,24 +183,31 @@ impl Gateway {
             }
         }
 
-        // No fallback yet: only the preferred candidate is tried.
-        let Some(provider) = self.router.candidates(req).into_iter().next() else {
+        let candidates = self.router.candidates(req);
+        if candidates.is_empty() {
             let err = GatewayError::NoProviderForModel(req.model.clone());
             log_gateway_error(ctx, &req.model, &err);
             return Err(err);
-        };
+        }
 
-        let output = if req.stream {
-            self.handle_stream(ctx, req, provider, started, map).await?
+        let (output, provider) = if req.stream {
+            let (stream, provider) = self
+                .stream_with_fallback(ctx, req, &candidates, started, map)
+                .await?;
+            (GatewayOutput::Stream(stream), provider)
         } else {
-            let resp = self.handle_complete(ctx, req, provider, started).await?;
+            let resp = self
+                .complete_with_fallback(ctx, req, &candidates, started)
+                .await?;
             if let (Some(caching), Some(key)) = (&self.caching, store_key) {
                 caching.store(key, &resp).await;
             }
-            GatewayOutput::Complete(self.restore(resp, &map))
+            let provider = resp.provider.clone();
+            (GatewayOutput::Complete(self.restore(resp, &map)), provider)
         };
         Ok(GatewayReply {
             output,
+            provider,
             cache: self.caching.as_ref().map(|_| CacheStatus::Miss),
         })
     }
@@ -230,71 +242,112 @@ impl Gateway {
         }
     }
 
-    async fn handle_complete(
+    /// Tries each candidate in order until one answers. Only retryable
+    /// failures move on to the next candidate; anything else ends the chain
+    /// (see [`final_error`] for what is reported).
+    async fn complete_with_fallback(
         &self,
         ctx: &RequestContext,
         req: &ChatRequest,
-        provider: Arc<dyn LlmProvider>,
+        candidates: &[Arc<dyn LlmProvider>],
         started: Instant,
     ) -> Result<ChatResponse, GatewayError> {
-        let resp = provider
-            .complete(req)
-            .await
-            .map_err(|err| convert_provider_error(ctx, &req.model, err))?;
-        if let Some(meter) = &self.meter {
-            match resp.usage {
-                Some(usage) => {
-                    meter
-                        .record(ctx, provider.name(), &req.model, usage, started)
-                        .await;
+        let mut failures = Vec::new();
+        for provider in candidates {
+            match provider.complete(req).await {
+                Ok(resp) => {
+                    self.record_usage(ctx, req, &resp, started).await;
+                    return Ok(resp);
                 }
-                None => tracing::warn!(
-                    request_id = %ctx.request_id,
-                    client = %ctx.client.0,
-                    provider = provider.name(),
-                    model = %req.model,
-                    "provider response has no usage; nothing recorded"
-                ),
+                Err(err) => {
+                    log_provider_failure(ctx, &req.model, &err);
+                    let retryable = err.retryable;
+                    failures.push(err);
+                    if !retryable {
+                        break;
+                    }
+                }
             }
         }
-        Ok(resp)
+        Err(final_error(failures))
     }
 
-    async fn handle_stream(
+    /// Records usage for a provider-served complete response.
+    async fn record_usage(
         &self,
         ctx: &RequestContext,
         req: &ChatRequest,
-        provider: Arc<dyn LlmProvider>,
+        resp: &ChatResponse,
+        started: Instant,
+    ) {
+        let Some(meter) = &self.meter else {
+            return;
+        };
+        match resp.usage {
+            Some(usage) => {
+                meter
+                    .record(ctx, &resp.provider, &req.model, usage, started)
+                    .await;
+            }
+            None => tracing::warn!(
+                request_id = %ctx.request_id,
+                client = %ctx.client.0,
+                provider = %resp.provider,
+                model = %req.model,
+                "provider response has no usage; nothing recorded"
+            ),
+        }
+    }
+
+    /// Like [`Self::complete_with_fallback`] for streams. Fallback is only
+    /// possible until the first chunk is committed, so a stream is accepted
+    /// once its first item has arrived intact; failures after that are
+    /// delivered to the client as stream errors.
+    async fn stream_with_fallback(
+        &self,
+        ctx: &RequestContext,
+        req: &ChatRequest,
+        candidates: &[Arc<dyn LlmProvider>],
         started: Instant,
         map: Arc<RedactionMap>,
-    ) -> Result<GatewayOutput, GatewayError> {
+    ) -> Result<(ChatStream, String), GatewayError> {
         // With metering on, ask the upstream to report usage in the final chunk.
         let (upstream_req, client_wants_usage) = match &self.meter {
             Some(_) => request_stream_usage(req),
             None => (req.clone(), true),
         };
-        let mut stream = provider
-            .stream(&upstream_req)
-            .await
-            .map_err(|err| convert_provider_error(ctx, &req.model, err))?;
-        // Restore innermost so metering and logging see the final text flow.
-        if let Some(stage) = &self.redaction {
-            stream = stage.restore_stream(stream, map);
-        }
-        if let Some(meter) = &self.meter {
-            let call = StreamCall {
-                ctx: ctx.clone(),
-                provider: provider.name().to_owned(),
-                model: req.model.clone(),
-                started,
+
+        let mut failures = Vec::new();
+        for provider in candidates {
+            let mut stream = match open_stream(provider.as_ref(), &upstream_req).await {
+                Ok(stream) => stream,
+                Err(err) => {
+                    log_provider_failure(ctx, &req.model, &err);
+                    let retryable = err.retryable;
+                    failures.push(err);
+                    if !retryable {
+                        break;
+                    }
+                    continue;
+                }
             };
-            stream = meter.clone().wrap_stream(stream, call, client_wants_usage);
+            // Restore innermost so metering and logging see the final text flow.
+            if let Some(stage) = &self.redaction {
+                stream = stage.restore_stream(stream, map);
+            }
+            if let Some(meter) = &self.meter {
+                let call = StreamCall {
+                    ctx: ctx.clone(),
+                    provider: provider.name().to_owned(),
+                    model: req.model.clone(),
+                    started,
+                };
+                stream = meter.clone().wrap_stream(stream, call, client_wants_usage);
+            }
+            let stream = log_stream_errors(ctx.clone(), req.model.clone(), stream);
+            return Ok((stream, provider.name().to_owned()));
         }
-        Ok(GatewayOutput::Stream(log_stream_errors(
-            ctx.clone(),
-            req.model.clone(),
-            stream,
-        )))
+        Err(final_error(failures))
     }
 }
 
@@ -311,7 +364,8 @@ fn validate(req: &ChatRequest) -> Result<(), GatewayError> {
     Ok(())
 }
 
-fn convert_provider_error(ctx: &RequestContext, model: &str, err: ProviderError) -> GatewayError {
+/// Logs one failed provider attempt, once, where it happens.
+fn log_provider_failure(ctx: &RequestContext, model: &str, err: &ProviderError) {
     tracing::warn!(
         request_id = %ctx.request_id,
         client = %ctx.client.0,
@@ -322,7 +376,6 @@ fn convert_provider_error(ctx: &RequestContext, model: &str, err: ProviderError)
         error = %err.message,
         "provider call failed"
     );
-    err.into()
 }
 
 fn log_gateway_error(ctx: &RequestContext, model: &str, err: &GatewayError) {
@@ -793,5 +846,209 @@ mod tests {
         assert_eq!(second.cache, Some(CacheStatus::Hit));
         assert_eq!(content(second), "echo: to b@y.org");
         assert_eq!(spy.seen.lock().unwrap().len(), 1);
+    }
+
+    // ---- fallback ----
+
+    /// How a scripted provider fails (or not) for complete and stream calls.
+    #[derive(Clone, Copy)]
+    enum Script {
+        Succeed,
+        /// Fails the call itself (before any stream exists).
+        Fail {
+            retryable: bool,
+        },
+        /// The stream starts, but its first item is an error.
+        StreamFirstItemFails {
+            retryable: bool,
+        },
+        /// The stream delivers one chunk, then fails.
+        StreamFailsAfterFirstChunk,
+    }
+
+    struct Scripted {
+        name: &'static str,
+        script: Script,
+        calls: AtomicUsize,
+    }
+
+    impl Scripted {
+        fn new(name: &'static str, script: Script) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                script,
+                calls: AtomicUsize::new(0),
+            })
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+        fn error(&self, retryable: bool) -> ProviderError {
+            ProviderError {
+                provider: self.name.into(),
+                status: Some(if retryable { 503 } else { 400 }),
+                message: format!("{} failed", self.name),
+                retryable,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for Scripted {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn supports_model(&self, _: &str) -> bool {
+            true
+        }
+        async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            match self.script {
+                Script::Fail { retryable } => Err(self.error(retryable)),
+                _ => Ok(ChatResponse {
+                    id: "1".into(),
+                    model: req.model.clone(),
+                    provider: self.name.into(),
+                    content: format!("from {}", self.name),
+                    finish_reason: Some("stop".into()),
+                    usage: None,
+                }),
+            }
+        }
+        async fn stream(&self, _: &ChatRequest) -> Result<ChatStream, ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let text = |t: &str| {
+                Ok(ChatChunk {
+                    content: Some(t.to_owned()),
+                    ..Default::default()
+                })
+            };
+            let items: Vec<Result<ChatChunk, ProviderError>> = match self.script {
+                Script::Fail { retryable } => return Err(self.error(retryable)),
+                Script::StreamFirstItemFails { retryable } => vec![Err(self.error(retryable))],
+                Script::StreamFailsAfterFirstChunk => {
+                    vec![text(self.name), Err(self.error(true))]
+                }
+                Script::Succeed => vec![text(self.name), text(" done")],
+            };
+            Ok(Box::pin(futures::stream::iter(items)))
+        }
+    }
+
+    async fn run_complete(providers: Vec<Arc<Scripted>>) -> Result<GatewayReply, GatewayError> {
+        let list: Vec<Arc<dyn LlmProvider>> = providers
+            .into_iter()
+            .map(|p| p as Arc<dyn LlmProvider>)
+            .collect();
+        let gw = gateway(list);
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+        gw.handle(&ctx, &request(false)).await
+    }
+
+    async fn run_stream(
+        providers: Vec<Arc<Scripted>>,
+    ) -> Result<(String, Vec<Result<ChatChunk, ProviderError>>), GatewayError> {
+        let list: Vec<Arc<dyn LlmProvider>> = providers
+            .into_iter()
+            .map(|p| p as Arc<dyn LlmProvider>)
+            .collect();
+        let gw = gateway(list);
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+        let reply = gw.handle(&ctx, &request(true)).await?;
+        let GatewayOutput::Stream(stream) = reply.output else {
+            panic!("expected a stream");
+        };
+        Ok((reply.provider, stream.collect().await))
+    }
+
+    fn stream_text(items: &[Result<ChatChunk, ProviderError>]) -> String {
+        items
+            .iter()
+            .filter_map(|i| i.as_ref().ok()?.content.clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_retryable_failure_falls_back_to_the_next_provider() {
+        let primary = Scripted::new("primary", Script::Fail { retryable: true });
+        let secondary = Scripted::new("secondary", Script::Succeed);
+        let reply = run_complete(vec![primary.clone(), secondary.clone()])
+            .await
+            .unwrap();
+        assert_eq!(reply.provider, "secondary");
+        assert!(
+            matches!(reply.output, GatewayOutput::Complete(r) if r.content == "from secondary")
+        );
+        assert_eq!((primary.calls(), secondary.calls()), (1, 1));
+    }
+
+    #[tokio::test]
+    async fn a_non_retryable_failure_stops_the_chain_and_is_passed_through() {
+        let primary = Scripted::new("primary", Script::Fail { retryable: false });
+        let secondary = Scripted::new("secondary", Script::Succeed);
+        let err = run_complete(vec![primary.clone(), secondary.clone()])
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, GatewayError::ProviderRejected(e) if e.provider == "primary"));
+        assert_eq!(secondary.calls(), 0, "no fallback after a rejection");
+    }
+
+    #[tokio::test]
+    async fn exhausting_every_candidate_lists_all_failures() {
+        let a = Scripted::new("a", Script::Fail { retryable: true });
+        let b = Scripted::new("b", Script::Fail { retryable: true });
+        match run_complete(vec![a, b]).await.err().unwrap() {
+            GatewayError::AllProvidersFailed(errors) => {
+                let names: Vec<_> = errors.iter().map(|e| e.provider.as_str()).collect();
+                assert_eq!(names, ["a", "b"]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn streams_fall_back_when_they_cannot_start() {
+        let primary = Scripted::new("primary", Script::Fail { retryable: true });
+        let secondary = Scripted::new("secondary", Script::Succeed);
+        let (provider, items) = run_stream(vec![primary, secondary]).await.unwrap();
+        assert_eq!(provider, "secondary");
+        assert_eq!(stream_text(&items), "secondary done");
+    }
+
+    #[tokio::test]
+    async fn streams_fall_back_when_the_first_item_is_a_retryable_error() {
+        let primary = Scripted::new("primary", Script::StreamFirstItemFails { retryable: true });
+        let secondary = Scripted::new("secondary", Script::Succeed);
+        let (provider, items) = run_stream(vec![primary, secondary.clone()]).await.unwrap();
+        assert_eq!(provider, "secondary");
+        assert_eq!(stream_text(&items), "secondary done");
+        assert_eq!(secondary.calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_non_retryable_first_item_error_is_not_retried_elsewhere() {
+        let primary = Scripted::new("primary", Script::StreamFirstItemFails { retryable: false });
+        let secondary = Scripted::new("secondary", Script::Succeed);
+        let err = run_stream(vec![primary, secondary.clone()])
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(err, GatewayError::ProviderRejected(_)));
+        assert_eq!(secondary.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn failures_after_the_first_chunk_reach_the_client_without_fallback() {
+        let primary = Scripted::new("primary", Script::StreamFailsAfterFirstChunk);
+        let secondary = Scripted::new("secondary", Script::Succeed);
+        let (provider, items) = run_stream(vec![primary, secondary.clone()]).await.unwrap();
+        assert_eq!(provider, "primary");
+        assert_eq!(stream_text(&items), "primary");
+        assert!(
+            items.last().unwrap().is_err(),
+            "the error is delivered in-stream"
+        );
+        assert_eq!(secondary.calls(), 0);
     }
 }

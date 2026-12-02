@@ -13,7 +13,8 @@ api_key_env = "GW_KEY_RESUME_TAILOR"
 # Omit to leave the client unthrottled.
 rate_limit = { requests_per_minute = 60, burst = 10 }
 
-# Upstream providers. Only kind = "openai" is supported for now.
+# Upstream providers: kind = "openai", "anthropic" or "ollama". Remove the ones
+# you do not use (each api_key_env named here must be set at startup).
 [[providers]]
 name = "openai"
 kind = "openai"
@@ -21,6 +22,30 @@ base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 models = ["gpt-*"]          # glob patterns of model names this provider serves
 timeout_secs = 60           # optional, default 60
+
+[[providers]]
+name = "anthropic"
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+models = ["claude-*"]
+
+[[providers]]
+name = "ollama"
+kind = "ollama"
+base_url = "http://localhost:11434"
+models = ["llama*", "qwen*"]   # Ollama needs no api_key_env
+
+# Optional routing. The first rule whose glob matches the requested model picks
+# the providers, in order: first = primary, the rest = fallbacks that are tried
+# only when the previous one fails with a retryable error (timeout, 429, 5xx).
+# Models no rule matches go to every provider whose `models` list matches.
+# Note: a fallback receives the model name as written, so it must know it.
+[routing]
+rules = [
+  { model = "claude-*", providers = ["anthropic"] },
+  # { model = "gpt-*", providers = ["openai", "another-openai-compatible"] },
+]
 
 # --- Usage metering ------------------------------------------------------------
 # Omit [usage] to disable metering and the /admin endpoints entirely.

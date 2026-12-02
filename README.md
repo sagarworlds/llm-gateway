@@ -7,7 +7,11 @@ OpenAI SDK's `base_url` at the gateway and keep your code unchanged. See
 ## Implemented
 
 - OpenAI-compatible `POST /v1/chat/completions`, streaming (SSE) and
-  non-streaming, proxied to an OpenAI upstream.
+  non-streaming, served by OpenAI, Anthropic or Ollama upstreams (requests and
+  responses are translated; clients always see the OpenAI format).
+- Glob routing rules with ordered fallback: when a provider fails with a
+  retryable error the next one is tried, and `X-Gateway-Provider` says who
+  answered.
 - Per-client gateway API keys; upstream keys stay on the server.
 - OpenAI-shaped error responses.
 - `GET /health`.
@@ -22,12 +26,10 @@ OpenAI SDK's `base_url` at the gateway and keep your code unchanged. See
 
 ## Proposed
 
-- Anthropic and Ollama providers, glob-based routing with ordered fallback
-  when a provider fails, and an `X-Gateway-Provider` response header.
 - Hardening: graceful shutdown, request timeouts, body size limit, JSON logs
   with request ids, Dockerfile.
-- Later ideas: caching streamed responses, Redis-backed cache and rate
-  limiter, per-client budgets.
+- Later ideas: caching streamed responses, translating tool calls between
+  providers, Redis-backed cache and rate limiter, per-client budgets.
 
 ## Quick start
 
@@ -37,6 +39,7 @@ cp config.example.toml config.toml        # edit clients/providers as needed
 # Keys live in environment variables named by `api_key_env` in the config.
 export GW_KEY_RESUME_TAILOR="choose-a-long-random-key"   # what clients present
 export OPENAI_API_KEY="sk-..."                            # what the gateway presents upstream
+export ANTHROPIC_API_KEY="sk-ant-..."                      # or delete the anthropic provider from the config
 export GW_ADMIN_KEY="another-long-random-key"             # for /admin/usage (separate from client keys)
 
 cargo run --release -p gateway-server -- config.toml
@@ -79,6 +82,69 @@ curl -H "Authorization: Bearer $GW_ADMIN_KEY" \
 `client`, `from` (inclusive) and `to` (exclusive) are optional; times are
 RFC 3339 or `YYYY-MM-DD` (UTC). The response lists totals per
 client/provider/model.
+
+## Providers, routing and fallback
+
+Three provider kinds are supported, each translated to and from the OpenAI
+format so clients never change:
+
+| `kind` | Upstream API | `api_key_env` |
+|---|---|---|
+| `openai` | chat completions (also OpenAI-compatible servers) | required |
+| `anthropic` | Messages API (`/v1/messages`) | required |
+| `ollama` | `/api/chat` | optional (only behind an authenticating proxy) |
+
+```toml
+[[providers]]
+name = "anthropic"
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key_env = "ANTHROPIC_API_KEY"
+models = ["claude-*"]
+
+[routing]
+rules = [
+  { model = "claude-*", providers = ["anthropic"] },
+  { model = "gpt-*",    providers = ["openai", "backup-openai"] },   # first = primary
+]
+```
+
+**Routing.** The first rule whose `model` glob matches picks the providers, in
+order. A provider named in a rule is used even if its own `models` list does
+not match, and the model name is sent to it as written, so the provider must
+know that name. Models no rule matches go to every provider whose `models`
+list matches, in config order. With no `[routing]` section, that is all
+routing there is.
+
+**Fallback.** Only *retryable* failures move on to the next provider:
+timeouts, connection errors, `429` and `5xx`.
+
+- If the first provider rejects the request itself (`400`, `404`, `422`), no
+  other provider is tried and its message is passed through: `400`/`422` as
+  `400 invalid_request_error`, `404` as `404 model_not_found`. A provider
+  answering `401`/`403` means the *gateway's* key was refused, so the client
+  gets a `502`, not a message about its own key.
+- If every provider fails, the client gets `502 upstream_error` listing each
+  attempt. A rejection that follows an earlier outage is reported this way too,
+  because a fallback may reject a model name the primary would have accepted.
+- Streams can fall back only until the first chunk has been sent; a failure
+  after that arrives as an error event and the stream ends.
+- Usage is recorded under the provider that actually answered.
+
+**Translation notes.**
+
+- Anthropic: system messages become the top-level `system` field;
+  `max_tokens` is mandatory there, so requests without it get 4096;
+  `stop` becomes `stop_sequences`. OpenAI-only options with no equivalent
+  (`stream_options`, `user`, `n`, ...) are not forwarded, and values outside
+  Anthropic's ranges (such as `temperature` above 1) are rejected by Anthropic
+  and passed through as a `400`.
+- Ollama: `max_tokens` becomes `options.num_predict`; `temperature`, `top_p`,
+  `seed` and `stop` move under `options`; token counts come from
+  `prompt_eval_count` and `eval_count` (when Ollama omits them, no usage is
+  recorded).
+- Only plain text messages are translated: tool calls, images and other
+  content types are not.
 
 ## PII redaction
 
@@ -156,12 +222,12 @@ cost 0 (token counts are those of the cached response).
 | Endpoint | Description |
 |---|---|
 | `GET /health` | Liveness probe, no auth. |
-| `POST /v1/chat/completions` | OpenAI chat completions. Needs `Authorization: Bearer <gateway key>`. May return `429` (rate limited). |
+| `POST /v1/chat/completions` | OpenAI chat completions. Needs `Authorization: Bearer <gateway key>`. May return `429` (rate limited). The response header `X-Gateway-Provider` names the provider that answered. |
 | `GET /admin/usage` | Usage totals. Needs the admin key; only exists when `[usage]` and `[admin]` are configured. |
 
 Errors use the OpenAI JSON shape (`{"error": {"message", "type", ...}}`):
 401 `authentication_error`, 429 `rate_limit_error`, 400 `invalid_request_error`,
-404 `model_not_found`,
+404 `model_not_found` (also when a provider rejects the model),
 502 `upstream_error`, 500 `internal_error`.
 
 ## Development
