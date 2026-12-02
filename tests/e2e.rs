@@ -284,6 +284,33 @@ async fn health_endpoint_needs_no_auth() {
 }
 
 #[tokio::test]
+async fn requests_for_more_than_one_choice_get_400_and_never_reach_upstream() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(json_response(COMPLETION))
+        .expect(1) // only the `n: 1` control request below
+        .mount(&upstream)
+        .await;
+    let gw = start_gateway(&upstream).await;
+
+    // Regression: streaming `n: 2` came back as one garbled message.
+    for stream in [true, false] {
+        let mut body = chat_body(stream);
+        body["n"] = json!(2);
+        let resp = gw.chat(Some(GATEWAY_KEY), body).await;
+        assert_eq!(resp.status(), 400, "stream = {stream}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert!(body["error"]["message"].as_str().unwrap().contains("`n`"));
+    }
+
+    let mut control = chat_body(false);
+    control["n"] = json!(1);
+    let resp = gw.chat(Some(GATEWAY_KEY), control).await;
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
 async fn keys_with_trailing_whitespace_in_the_environment_still_work() {
     let upstream = MockServer::start().await;
     Mock::given(method("POST"))

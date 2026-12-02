@@ -366,6 +366,16 @@ fn validate(req: &ChatRequest) -> Result<(), GatewayError> {
             "`messages` must contain at least one message".into(),
         ));
     }
+    // The canonical response holds a single choice, so `n > 1` would either
+    // drop the extra choices (non-streaming) or interleave them into one
+    // garbled message (streaming). Reject it up front instead.
+    if let Some(n) = req.extra.get("n") {
+        if !n.is_null() && n.as_f64() != Some(1.0) {
+            return Err(GatewayError::BadRequest(
+                "`n` must be 1: the gateway returns a single choice per request".into(),
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -525,6 +535,33 @@ mod tests {
             gw.handle(&ctx, &req).await,
             Err(GatewayError::BadRequest(_))
         ));
+    }
+
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn handle_rejects_more_than_one_choice() {
+        let gw = gateway(vec![Arc::new(EchoProvider)]);
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+        for n in [json!(2), json!(0), json!(-1), json!(1.5), json!("2")] {
+            let mut req = request(false);
+            req.extra.insert("n".into(), n.clone());
+            match gw.handle(&ctx, &req).await {
+                Err(GatewayError::BadRequest(msg)) => assert!(msg.contains("`n`"), "{msg}"),
+                _ => panic!("n = {n} must be rejected"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn handle_accepts_a_single_choice() {
+        let gw = gateway(vec![Arc::new(EchoProvider)]);
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+        for n in [json!(1), json!(1.0), json!(null)] {
+            let mut req = request(false);
+            req.extra.insert("n".into(), n.clone());
+            assert!(gw.handle(&ctx, &req).await.is_ok(), "n = {n}");
+        }
     }
 
     // ---- caching ----
