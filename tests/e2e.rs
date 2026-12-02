@@ -1264,6 +1264,27 @@ async fn invalid_redaction_config_stops_startup_with_a_clear_message() {
 }
 
 #[tokio::test]
+async fn an_oversized_cache_ttl_stops_startup_with_a_clear_message() {
+    let config = write_config(
+        "127.0.0.1:0",
+        "http://127.0.0.1:1",
+        "",
+        "[cache]\nttl_secs = 99999999999999\n",
+    );
+    let output = gateway_command(&config)
+        .output()
+        .await
+        .expect("run gateway binary");
+    let _ = std::fs::remove_file(&config);
+
+    // A panic would exit with 101 and print "panicked"; a config error exits 1.
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "stderr was: {stderr}");
+    assert!(!stderr.contains("panicked"), "stderr was: {stderr}");
+    assert!(stderr.contains("cache.ttl_secs"), "stderr was: {stderr}");
+}
+
+#[tokio::test]
 async fn logs_never_contain_original_values() {
     let upstream = MockServer::start().await;
     mock_echo_upstream(&upstream).await;

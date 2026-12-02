@@ -613,6 +613,14 @@ impl Config {
             if cache.ttl_secs == 0 {
                 return invalid("cache.ttl_secs must be > 0".into());
             }
+            // The cache library panics on absurdly long TTLs; report it as a
+            // config error instead of crashing at startup.
+            if cache.ttl_secs > gateway_policies::MAX_TTL.as_secs() {
+                return invalid(format!(
+                    "cache.ttl_secs must be at most {} (10 years)",
+                    gateway_policies::MAX_TTL.as_secs()
+                ));
+            }
         }
         if self.admin.is_some() && self.usage.is_none() {
             return invalid("[admin] requires a [usage] section (nothing to report)".into());
@@ -881,6 +889,19 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_a_cache_ttl_above_the_maximum() {
+        // Regression: 99999999999999 reached moka and panicked at startup.
+        let max = gateway_policies::MAX_TTL.as_secs();
+        for ttl in [max + 1, 99_999_999_999_999, i64::MAX as u64] {
+            let text = format!("{VALID}\n[cache]\nttl_secs = {ttl}\n");
+            let msg = invalid_message(&text);
+            assert!(msg.contains("cache.ttl_secs"), "{msg}");
+        }
+        let at_max = format!("{VALID}\n[cache]\nttl_secs = {max}\n");
+        assert!(parse_str(&at_max).is_ok());
     }
 
     #[test]

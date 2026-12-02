@@ -6,6 +6,11 @@ use async_trait::async_trait;
 use gateway_core::{CacheKey, ChatResponse, ResponseCache};
 use moka::future::Cache;
 
+/// Longest time-to-live the cache accepts: 10 years. `moka` panics above 1000
+/// years, so configuration is validated against this much lower, documented
+/// bound and [`MokaResponseCache::new`] clamps to it as a safety net.
+pub const MAX_TTL: Duration = Duration::from_secs(10 * 365 * 24 * 60 * 60);
+
 /// Bounded cache with a per-entry time-to-live, safe for concurrent use.
 ///
 /// Entries are evicted when the capacity is exceeded (least recently/
@@ -16,11 +21,13 @@ pub struct MokaResponseCache {
 
 impl MokaResponseCache {
     /// Creates a cache holding at most `max_entries` responses for `ttl` each.
+    ///
+    /// A `ttl` above [`MAX_TTL`] is clamped to it rather than panicking.
     pub fn new(max_entries: u64, ttl: Duration) -> Self {
         Self {
             inner: Cache::builder()
                 .max_capacity(max_entries)
-                .time_to_live(ttl)
+                .time_to_live(ttl.min(MAX_TTL))
                 .build(),
         }
     }
@@ -69,5 +76,14 @@ mod tests {
         cache.put(key, response("short-lived")).await;
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(cache.get(&key).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_oversized_ttl_is_clamped_instead_of_panicking() {
+        // moka panics for time_to_live above 1000 years.
+        let cache = MokaResponseCache::new(10, Duration::MAX);
+        let key = CacheKey([2; 32]);
+        cache.put(key, response("kept")).await;
+        assert_eq!(cache.get(&key).await.unwrap().content, "kept");
     }
 }
