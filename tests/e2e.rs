@@ -160,9 +160,20 @@ async fn start_gateway_text(
     make_config: impl FnOnce(&str) -> String,
     scratch_files: Vec<PathBuf>,
 ) -> TestGateway {
+    start_gateway_text_env(make_config, scratch_files, &[]).await
+}
+
+/// Like [`start_gateway_text`], with environment variables that override the
+/// default test keys (e.g. a key stored with a trailing newline).
+async fn start_gateway_text_env(
+    make_config: impl FnOnce(&str) -> String,
+    scratch_files: Vec<PathBuf>,
+    envs: &[(&str, &str)],
+) -> TestGateway {
     let listen = format!("127.0.0.1:{}", free_port());
     let config_path = write_config_text(&make_config(&listen));
     let child = gateway_command(&config_path)
+        .envs(envs.iter().copied())
         .spawn()
         .expect("spawn gateway binary");
     let gw = TestGateway {
@@ -296,6 +307,34 @@ async fn requests_for_more_than_one_choice_get_400_and_never_reach_upstream() {
     let mut control = chat_body(false);
     control["n"] = json!(1);
     let resp = gw.chat(Some(GATEWAY_KEY), control).await;
+    assert_eq!(resp.status(), 200);
+}
+
+#[tokio::test]
+async fn keys_with_trailing_whitespace_in_the_environment_still_work() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        // The upstream key must reach the provider without the newline.
+        .and(header(
+            "authorization",
+            format!("Bearer {UPSTREAM_KEY}").as_str(),
+        ))
+        .respond_with(json_response(COMPLETION))
+        .expect(1)
+        .mount(&upstream)
+        .await;
+    let gw = start_gateway_text_env(
+        |listen| config_toml(listen, &upstream.uri(), "", ""),
+        vec![],
+        &[
+            ("GW_TEST_KEY", &format!("{GATEWAY_KEY}\n")),
+            ("GW_TEST_UPSTREAM_KEY", &format!("{UPSTREAM_KEY} \n")),
+        ],
+    )
+    .await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
     assert_eq!(resp.status(), 200);
 }
 

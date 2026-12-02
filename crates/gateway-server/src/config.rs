@@ -640,8 +640,11 @@ fn require_env(
     var: &str,
     used_by: &str,
 ) -> Result<String, ConfigError> {
-    match env(var) {
-        Some(value) if !value.trim().is_empty() => Ok(value),
+    // Trim: values from Kubernetes secrets or `.env` files often end in a
+    // newline, and bearer tokens are compared trimmed, so an untrimmed key
+    // could never match a client and could not be sent as a header.
+    match env(var).map(|value| value.trim().to_owned()) {
+        Some(value) if !value.is_empty() => Ok(value),
         _ => Err(ConfigError::MissingEnv {
             var: var.to_owned(),
             used_by: used_by.to_owned(),
@@ -721,6 +724,33 @@ mod tests {
             }
             other => panic!("expected MissingEnv, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn keys_read_from_the_environment_are_trimmed() {
+        // Regression: a trailing newline (Kubernetes secret, `.env` file) was
+        // accepted at startup but then never matched or built a valid header.
+        let padded = |var: &str| env(var).map(|v| format!(" {v}\n"));
+        let text = format!(
+            "{VALID}\n[usage]\nsqlite_path = \"u.db\"\n[admin]\napi_key_env = \"GW_KEY_ADMIN\"\n"
+        );
+        let padded_env = |var: &str| match var {
+            "GW_KEY_ADMIN" => Some("admin-secret\r\n".to_owned()),
+            other => padded(other),
+        };
+        let cfg = parse(&text, "test.toml", &padded_env).unwrap();
+        assert_eq!(cfg.clients[0].api_key, "gw-secret");
+        assert_eq!(cfg.providers[0].api_key.as_deref(), Some("sk-upstream"));
+        assert_eq!(cfg.admin_api_key.as_deref(), Some("admin-secret"));
+    }
+
+    #[test]
+    fn whitespace_only_env_var_is_still_missing() {
+        let blank = |_: &str| Some(" \n".to_owned());
+        assert!(matches!(
+            parse(VALID, "test.toml", &blank),
+            Err(ConfigError::MissingEnv { .. })
+        ));
     }
 
     #[test]
