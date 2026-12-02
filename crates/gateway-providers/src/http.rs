@@ -32,6 +32,7 @@ pub async fn send_checked(
             status: None,
             message: format!("timed out after {timeout:?} waiting for upstream"),
             retryable: true,
+            detail: None,
         })?
         .map_err(|e| from_transport_error(provider, &e))?;
 
@@ -39,11 +40,16 @@ pub async fn send_checked(
     if status.is_success() {
         return Ok(response);
     }
-    let body = response
-        .text()
-        .await
-        .unwrap_or_else(|e| format!("<unreadable body: {e}>"));
-    Err(from_status(provider, status.as_u16(), &body))
+    match response.text().await {
+        Ok(body) => Err(from_status(provider, status.as_u16(), &body)),
+        Err(e) => {
+            // The read error names the upstream URL: keep it out of the
+            // client-visible message and in the log detail.
+            let mut err = from_status(provider, status.as_u16(), "<unreadable body>");
+            err.detail = Some(transport_detail(&e));
+            Err(err)
+        }
+    }
 }
 
 /// JSON number for an `f32` setting such as `temperature`.
@@ -67,6 +73,7 @@ pub fn invalid_response(provider: &str, detail: impl std::fmt::Display) -> Provi
         status: None,
         message: format!("invalid upstream response: {detail}"),
         retryable: false,
+        detail: None,
     }
 }
 
@@ -82,9 +89,39 @@ pub fn from_transport_error(provider: &str, err: &reqwest::Error) -> ProviderErr
     ProviderError {
         provider: provider.to_owned(),
         status: None,
-        message: err.to_string(),
+        message: transport_summary(err).to_owned(),
         retryable: true,
+        detail: Some(transport_detail(err)),
     }
+}
+
+/// Client-safe description of a transport failure, chosen by error kind.
+///
+/// `reqwest::Error`'s own text includes the full request URL (host, path and
+/// query), which is internal topology and may carry a token from `base_url`.
+pub fn transport_summary(err: &reqwest::Error) -> &'static str {
+    if err.is_timeout() {
+        "timed out waiting for upstream"
+    } else if err.is_connect() {
+        "could not connect to upstream"
+    } else if err.is_body() || err.is_decode() {
+        "upstream connection failed while reading the response"
+    } else {
+        "upstream request failed"
+    }
+}
+
+/// Full text of a transport failure, URL and causes included, for the server
+/// logs only.
+pub fn transport_detail(err: &reqwest::Error) -> String {
+    let mut text = err.to_string();
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        text.push_str(": ");
+        text.push_str(&cause.to_string());
+        source = cause.source();
+    }
+    text
 }
 
 /// Converts a non-success upstream response into a [`ProviderError`],
@@ -95,6 +132,7 @@ pub fn from_status(provider: &str, status: u16, body: &str) -> ProviderError {
         status: Some(status),
         message: extract_error_message(body),
         retryable: is_retryable_status(status),
+        detail: None,
     }
 }
 
@@ -112,6 +150,24 @@ fn extract_error_message(body: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn transport_errors_hide_the_upstream_url_from_the_message() {
+        // Nothing listens on port 1, so the connect fails immediately.
+        let url = "http://127.0.0.1:1/internal-path?token=abc123";
+        let err = reqwest::Client::new().get(url).send().await.unwrap_err();
+        let converted = from_transport_error("oa", &err);
+
+        assert_eq!(converted.message, "could not connect to upstream");
+        assert!(converted.retryable);
+        for secret in ["127.0.0.1", "internal-path", "abc123"] {
+            assert!(!converted.message.contains(secret), "{}", converted.message);
+            assert!(!converted.to_string().contains(secret));
+        }
+        // The server log keeps the full detail.
+        let detail = converted.detail.expect("detail for the logs");
+        assert!(detail.contains("internal-path?token=abc123"), "{detail}");
+    }
 
     #[test]
     fn f32_settings_keep_their_written_value() {

@@ -9,6 +9,7 @@ use futures::stream::BoxStream;
 use futures::StreamExt;
 use gateway_core::{ChatChunk, ChatStream, ProviderError};
 
+use crate::http;
 use crate::sse::Framer;
 
 /// What one upstream frame contributes to the output stream.
@@ -73,12 +74,18 @@ struct StreamState {
 
 impl StreamState {
     fn fail(&mut self, retryable: bool, message: String) {
+        self.fail_with_detail(retryable, message, None);
+    }
+
+    /// Like [`Self::fail`], with log-only detail that clients never see.
+    fn fail_with_detail(&mut self, retryable: bool, message: String, detail: Option<String>) {
         self.finished = true;
         self.pending.push_back(Err(ProviderError {
             provider: self.provider.clone(),
             status: None,
             message,
             retryable,
+            detail,
         }));
     }
 
@@ -115,8 +122,12 @@ async fn next_item(mut st: StreamState) -> Option<(Result<ChatChunk, ProviderErr
                 Err(e) => st.fail(false, format!("upstream sent invalid UTF-8: {e}")),
             },
             Some(Err(e)) => {
-                let message = format!("upstream stream interrupted: {e}");
-                st.fail(true, message);
+                // The error text names the upstream URL; only the log gets it.
+                let message = format!(
+                    "upstream stream interrupted: {}",
+                    http::transport_summary(&e)
+                );
+                st.fail_with_detail(true, message, Some(http::transport_detail(&e)));
             }
             None => {
                 match st.framer.finish() {

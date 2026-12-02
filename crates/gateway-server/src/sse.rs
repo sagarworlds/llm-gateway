@@ -235,6 +235,7 @@ mod tests {
                 status: None,
                 message: "cut".into(),
                 retryable: true,
+                detail: None,
             }),
             Ok(ChatChunk::default()),
         ];

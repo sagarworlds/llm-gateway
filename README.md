@@ -237,6 +237,9 @@ connection errors, `429` and `5xx`.
 - If every provider fails, the client gets `502 upstream_error` listing each
   attempt. A rejection that follows an earlier outage is reported this way
   too, because a fallback may reject a model name the primary would accept.
+  Connection and timeout failures are described by kind (for example `could
+  not connect to upstream`); the upstream URL and the underlying error appear
+  only in the server log.
 - A stream can fall back only until its first chunk has been sent; a failure
   after that arrives as an error event and the stream ends.
 - Usage is recorded under the provider that actually answered.

@@ -207,6 +207,7 @@ mod tests {
                 status,
                 message: "temperature too high".into(),
                 retryable: false,
+                detail: None,
             }))
         };
         for status in [400, 422] {
@@ -249,6 +250,7 @@ mod tests {
             status: Some(503),
             message: "overloaded".into(),
             retryable: true,
+            detail: None,
         }]);
         assert!(error_parts(&err).message.contains("overloaded"));
     }

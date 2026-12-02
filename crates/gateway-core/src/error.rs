@@ -12,7 +12,12 @@ pub struct ProviderError {
     pub provider: String,
     /// Upstream HTTP status, when the failure came from a response.
     pub status: Option<u16>,
+    /// Client-safe summary: it is sent to API clients, so it must not contain
+    /// internal addresses (upstream URLs, hosts, query strings).
     pub message: String,
+    /// Internal detail for the server logs only (for example the transport
+    /// error including the upstream URL); never sent to clients.
+    pub detail: Option<String>,
     /// Whether trying another provider could succeed (timeouts, 429, 5xx).
     pub retryable: bool,
 }
@@ -111,6 +116,7 @@ mod tests {
             status: Some(503),
             message: "overloaded".into(),
             retryable: true,
+            detail: None,
         };
         assert_eq!(
             err.to_string(),

@@ -405,6 +405,7 @@ mod tests {
                 status: None,
                 message: "cut".into(),
                 retryable: true,
+                detail: None,
             }),
         ])
         .await;
