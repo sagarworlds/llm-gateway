@@ -1186,6 +1186,31 @@ async fn a_card_number_next_to_other_digits_never_reaches_the_upstream() {
 }
 
 #[tokio::test]
+async fn a_card_number_after_a_number_that_passes_luhn_never_reaches_the_upstream() {
+    let upstream = MockServer::start().await;
+    mock_echo_upstream(&upstream).await;
+    let gw = start_gateway_with(&upstream, REDACTION_CONFIG, vec![]).await;
+
+    // `1000000006 4111` passes Luhn, which used to swallow the card's head.
+    let text = "ref 1000000006 4111 1111 1111 1111 and 2024-01-09 4111 1111 1111 1111";
+    let mut body = chat_body(false);
+    body["messages"][0]["content"] = json!(text);
+    let resp = gw.chat(Some(GATEWAY_KEY), body).await;
+    let reply: Value = resp.json().await.unwrap();
+
+    let sent = upstream_bodies(&upstream).await;
+    assert!(
+        !sent[0].contains("1111"),
+        "upstream saw card digits: {}",
+        sent[0]
+    );
+    assert_eq!(
+        reply["choices"][0]["message"]["content"],
+        format!("echo: {text}")
+    );
+}
+
+#[tokio::test]
 async fn without_a_redaction_section_values_are_sent_as_is() {
     let upstream = MockServer::start().await;
     mock_echo_upstream(&upstream).await;

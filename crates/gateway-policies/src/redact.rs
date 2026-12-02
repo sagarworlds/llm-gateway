@@ -110,6 +110,14 @@ impl RegexRedactor {
             if hit.start >= covered_to {
                 covered_to = hit.end;
                 selected.push(hit);
+            } else if hit.end > covered_to && self.patterns[hit.pattern].refiner.is_some() {
+                // A card that starts inside an earlier hit (a phone number
+                // swallowing its first groups) must not lose its tail: grow
+                // the selected hit to cover it rather than drop the card.
+                covered_to = hit.end;
+                if let Some(last) = selected.last_mut() {
+                    last.end = hit.end;
+                }
             }
         }
         selected
@@ -215,11 +223,12 @@ fn is_valid_label(label: &str) -> bool {
 /// Finds the card numbers inside a run of digit groups.
 ///
 /// The run is split into groups at the separators; a card is a sequence of
-/// whole groups holding 13-19 digits that passes Luhn. Scanning from the
-/// left and preferring the longest span at each start keeps the result
-/// deterministic and non-overlapping; aligning to group boundaries stops a
-/// neighbouring number from being split mid-group. Cost is linear in the
-/// number of groups because a span never needs more than 19 digits.
+/// whole groups holding 13-19 digits that passes Luhn. Every valid window is
+/// found and overlapping windows are merged into one span, so no digit of a
+/// real card stays visible even when a false window overlaps it; aligning to
+/// group boundaries stops a neighbouring number from being split mid-group.
+/// Cost is linear in the number of groups because a window never needs more
+/// than 19 digits (at most 19 windows start at each group).
 ///
 /// Returns byte ranges relative to `run`.
 fn card_spans(run: &str) -> Vec<Range<usize>> {
@@ -237,31 +246,38 @@ fn card_spans(run: &str) -> Vec<Range<usize>> {
         }
     }
 
-    let mut spans = Vec::new();
-    let mut first = 0;
-    while first < groups.len() {
-        // Every candidate end for this start, longest (most groups) first.
+    // Collect EVERY Luhn-valid window (all starts, all ends) and mask the
+    // union of those that overlap. Taking only the first window per start and
+    // resuming after it let a false window (an id or date in front of a card
+    // that happens to pass Luhn) eat the head of the real card and leave the
+    // rest in clear. Over-masking a neighbour is harmless (it is restored in
+    // the response); leaving card digits visible is not.
+    let mut spans: Vec<Range<usize>> = Vec::new();
+    // Index of the last group covered by the span being built.
+    let mut open_last = 0;
+    for first in 0..groups.len() {
         let mut digits = 0;
-        let mut ends = Vec::new();
         for (offset, group) in groups[first..].iter().enumerate() {
             digits += group.2;
             if digits > 19 {
                 break;
             }
-            if digits >= 13 {
-                ends.push(first + offset);
+            let last = first + offset;
+            if digits >= 13 && is_luhn_card_number(&run[groups[first].0..groups[last].1]) {
+                match spans.last_mut() {
+                    // Starts inside (or on the last group of) the open span.
+                    Some(span) if first <= open_last => {
+                        if last > open_last {
+                            span.end = groups[last].1;
+                            open_last = last;
+                        }
+                    }
+                    _ => {
+                        spans.push(groups[first].0..groups[last].1);
+                        open_last = last;
+                    }
+                }
             }
-        }
-        let found = ends
-            .into_iter()
-            .rev()
-            .find(|&last| is_luhn_card_number(&run[groups[first].0..groups[last].1]));
-        match found {
-            Some(last) => {
-                spans.push(groups[first].0..groups[last].1);
-                first = last + 1;
-            }
-            None => first += 1,
         }
     }
     spans
@@ -397,6 +413,47 @@ mod tests {
             assert!(!out.contains("4111"), "{text} => {out}");
             assert_eq!(out, expected, "{text}");
         }
+    }
+
+    #[test]
+    fn card_is_fully_masked_when_a_false_window_overlaps_its_head() {
+        // Regression: a Luhn-valid window made of the digits in front of a
+        // card plus the card's first group(s) used to consume the head of
+        // the card, leaving the tail in clear.
+        for text in [
+            "ref 1000000006 4111 1111 1111 1111",
+            "2024-01-09 4111 1111 1111 1111",
+            "2024-01-05 4111 1111 1111 1111",
+            // The phone hit also swallows the card's first groups.
+            "+1 555 4111 1111 1111 1111",
+        ] {
+            let out = masked(text);
+            assert!(!out.contains("1111"), "{text} => {out}");
+        }
+    }
+
+    #[test]
+    fn card_is_masked_after_any_date_prefix() {
+        // The reported leak rate was ~29% of ISO dates placed before a card.
+        // Build the redactor once: compiling the regexes per date is slow.
+        let redactor = all_builtin();
+        for year in 2024..=2026 {
+            for month in 1..=12 {
+                for day in 1..=28 {
+                    let text = format!("{year}-{month:02}-{day:02} 4111 1111 1111 1111");
+                    let out = redact(&redactor, &text).0;
+                    assert!(!out.contains("1111"), "{text} => {out}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn card_spans_stay_linear_on_long_digit_runs() {
+        let run = "1234 ".repeat(20_000);
+        let start = std::time::Instant::now();
+        let _ = card_spans(run.trim_end());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]
