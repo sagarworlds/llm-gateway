@@ -366,6 +366,7 @@ fn validate(req: &ChatRequest) -> Result<(), GatewayError> {
             "`messages` must contain at least one message".into(),
         ));
     }
+    reject_tool_calling(req)?;
     // The canonical response holds a single choice, so `n > 1` would either
     // drop the extra choices (non-streaming) or interleave them into one
     // garbled message (streaming). Reject it up front instead.
@@ -377,6 +378,42 @@ fn validate(req: &ChatRequest) -> Result<(), GatewayError> {
         }
     }
     Ok(())
+}
+
+/// Refuses tool/function calling, which the gateway does not translate.
+///
+/// Without this a `tools` request would reach an OpenAI upstream, whose reply
+/// carries `tool_calls` instead of text; the canonical response has nowhere
+/// to put them, so the client would get an empty message that looks like a
+/// success. A clear error is better than a silently wrong answer.
+/// Harmless "off" values (`tool_choice: "none"`, empty `tools`) are allowed.
+fn reject_tool_calling(req: &ChatRequest) -> Result<(), GatewayError> {
+    let in_use = |key: &str, off_value: Option<&str>| match req.extra.get(key) {
+        None | Some(serde_json::Value::Null) => false,
+        Some(serde_json::Value::Array(items)) => !items.is_empty(),
+        Some(serde_json::Value::String(s)) => Some(s.as_str()) != off_value,
+        Some(_) => true,
+    };
+    let used: Vec<&str> = [
+        ("tools", None),
+        ("functions", None),
+        ("tool_choice", Some("none")),
+        ("function_call", Some("none")),
+    ]
+    .into_iter()
+    .filter(|(key, off)| in_use(key, *off))
+    .map(|(key, _)| key)
+    .collect();
+    if used.is_empty() {
+        return Ok(());
+    }
+    Err(GatewayError::BadRequest(format!(
+        "tool calling is not supported by this gateway; remove {}",
+        used.iter()
+            .map(|k| format!("`{k}`"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )))
 }
 
 /// Logs one failed provider attempt, once, where it happens.
@@ -525,6 +562,40 @@ mod tests {
             gw.handle(&ctx, &request(false)).await,
             Err(GatewayError::NoProviderForModel(m)) if m == "m"
         ));
+    }
+
+    #[tokio::test]
+    async fn tool_calling_is_rejected_but_off_values_are_fine() {
+        let gw = gateway(vec![Arc::new(EchoProvider)]);
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+
+        for (key, value) in [
+            ("tools", serde_json::json!([{ "type": "function" }])),
+            ("functions", serde_json::json!([{ "name": "f" }])),
+            ("tool_choice", serde_json::json!("auto")),
+            ("tool_choice", serde_json::json!({ "type": "function" })),
+            ("function_call", serde_json::json!("auto")),
+        ] {
+            let mut req = request(false);
+            req.extra.insert(key.into(), value);
+            match gw.handle(&ctx, &req).await {
+                Err(GatewayError::BadRequest(msg)) => {
+                    assert!(msg.contains(&format!("`{key}`")), "{key}: {msg}");
+                }
+                other => panic!("{key}: expected BadRequest, got {:?}", other.map(|_| ())),
+            }
+        }
+
+        for (key, value) in [
+            ("tools", serde_json::json!([])),
+            ("tools", serde_json::Value::Null),
+            ("tool_choice", serde_json::json!("none")),
+            ("function_call", serde_json::json!("none")),
+        ] {
+            let mut req = request(false);
+            req.extra.insert(key.into(), value);
+            assert!(gw.handle(&ctx, &req).await.is_ok(), "{key} off value");
+        }
     }
 
     #[tokio::test]

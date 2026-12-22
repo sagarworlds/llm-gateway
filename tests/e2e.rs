@@ -2744,3 +2744,95 @@ async fn shutdown_does_not_wait_forever_for_stuck_requests() {
     let answered_ok = matches!(&outcome, Ok(status) if *status == 200);
     assert!(!answered_ok, "{outcome:?}");
 }
+
+// ---- Compatibility: request shapes ----------------------------------------------
+
+#[tokio::test]
+async fn tool_calling_requests_get_a_clear_400_and_never_reach_a_provider() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_gateway(&upstream).await;
+
+    let mut body = chat_body(false);
+    body["tools"] = json!([{ "type": "function", "function": { "name": "get_weather" } }]);
+    body["tool_choice"] = json!("auto");
+    let resp = gw.chat(Some(GATEWAY_KEY), body).await;
+
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "invalid_request_error");
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("`tools`") && message.contains("`tool_choice`"),
+        "{message}"
+    );
+    assert_eq!(upstream_calls(&upstream).await, 0);
+
+    // Switching tool use explicitly off is harmless and still works.
+    let mut off = chat_body(false);
+    off["tool_choice"] = json!("none");
+    off["tools"] = json!([]);
+    assert_eq!(gw.chat(Some(GATEWAY_KEY), off).await.status(), 200);
+}
+
+#[tokio::test]
+async fn developer_role_and_text_part_content_are_accepted() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_gateway(&upstream).await;
+
+    let resp = gw
+        .chat(
+            Some(GATEWAY_KEY),
+            json!({
+                "model": "gpt-4o-mini",
+                "messages": [
+                    { "role": "developer", "content": "Be brief." },
+                    { "role": "user", "content": [
+                        { "type": "text", "text": "Hello" },
+                        { "type": "text", "text": "world" },
+                    ]},
+                ],
+            }),
+        )
+        .await;
+    assert_eq!(resp.status(), 200);
+
+    // The provider receives the canonical shape: `system` and plain strings.
+    let sent = received_json(&upstream, 0).await;
+    assert_eq!(
+        sent["messages"],
+        json!([
+            { "role": "system", "content": "Be brief." },
+            { "role": "user", "content": "Hello\nworld" },
+        ])
+    );
+}
+
+#[tokio::test]
+async fn images_and_other_non_text_parts_are_refused_clearly() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_gateway(&upstream).await;
+
+    let resp = gw
+        .chat(
+            Some(GATEWAY_KEY),
+            json!({
+                "model": "gpt-4o-mini",
+                "messages": [{ "role": "user", "content": [
+                    { "type": "image_url", "image_url": { "url": "https://example.com/cat.png" } },
+                ]}],
+            }),
+        )
+        .await;
+
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    let message = body["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("image_url") && message.contains("only text"),
+        "{message}"
+    );
+    assert_eq!(upstream_calls(&upstream).await, 0);
+}
