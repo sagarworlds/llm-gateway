@@ -63,6 +63,12 @@ pub fn error_parts(err: &GatewayError) -> ErrorParts {
             None,
         ),
         GatewayError::ProviderRejected(err) => rejection_parts(err),
+        GatewayError::ModelNotAllowed { model } => (
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            format!("This API key is not allowed to use the model `{model}`."),
+            None,
+        ),
         GatewayError::Timeout => (
             StatusCode::GATEWAY_TIMEOUT,
             "timeout_error",
@@ -186,6 +192,11 @@ mod tests {
             ),
             (GatewayError::Internal("boom".into()), 500, "internal_error"),
             (GatewayError::Timeout, 504, "timeout_error"),
+            (
+                GatewayError::ModelNotAllowed { model: "m".into() },
+                403,
+                "permission_error",
+            ),
             (
                 GatewayError::PayloadTooLarge { limit_bytes: 10 },
                 413,

@@ -125,3 +125,10 @@ pub trait Redactor: Send + Sync {
     /// Replaces placeholders issued into `map` with their original values.
     fn restore(&self, text: &str, map: &RedactionMap) -> String;
 }
+
+/// Decides which models a client may request.
+pub trait ModelPolicy: Send + Sync {
+    /// Whether `client` may use `model`, as named in the request (an alias
+    /// or a concrete name, before any routing).
+    fn allows(&self, client: &ClientId, model: &str) -> bool;
+}

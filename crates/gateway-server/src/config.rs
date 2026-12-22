@@ -207,6 +207,8 @@ pub struct ClientConfig {
     pub api_key_env: String,
     /// Absent = this client is not rate limited.
     pub rate_limit: Option<RateLimitConfig>,
+    /// Globs of model names (as requested) this client may use. Absent = any.
+    pub allowed_models: Option<Vec<String>>,
 }
 
 /// A client's `rate_limit = { requests_per_minute, burst }`.
@@ -260,6 +262,7 @@ pub struct ResolvedClient {
     pub id: String,
     pub api_key: String,
     pub rate_limit: Option<RateLimitConfig>,
+    pub allowed_models: Option<Vec<String>>,
 }
 
 /// A provider with its API key resolved from the environment.
@@ -391,6 +394,7 @@ impl Config {
                     id: c.id,
                     api_key,
                     rate_limit: c.rate_limit,
+                    allowed_models: c.allowed_models,
                 })
             })
             .collect::<Result<Vec<_>, ConfigError>>()?;
@@ -518,6 +522,17 @@ impl Config {
             }
             if !seen.insert(c.id.as_str()) {
                 return invalid(format!("duplicate client id `{}`", c.id));
+            }
+            if let Some(models) = &c.allowed_models {
+                // An empty list would silently lock the client out of everything;
+                // leave the key out for "no restriction".
+                if models.is_empty() || models.iter().any(|m| m.trim().is_empty()) {
+                    return invalid(format!(
+                        "client `{}`: allowed_models must list at least one non-empty model name \
+                         (omit it to allow every model)",
+                        c.id
+                    ));
+                }
             }
             if let Some(limit) = &c.rate_limit {
                 if limit.requests_per_minute == 0 || limit.burst == 0 {
@@ -1165,6 +1180,31 @@ mod tests {
                 &format!("listen = \"127.0.0.1:8080\"\n{bad}"),
             );
             assert!(parse_str(&text).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn parses_and_validates_allowed_models() {
+        let text = VALID.replace(
+            "api_key_env = \"GW_KEY_APP\"",
+            "api_key_env = \"GW_KEY_APP\"\nallowed_models = [\"gpt-*\", \"fast\"]",
+        );
+        let cfg = parse_str(&text).unwrap();
+        assert_eq!(
+            cfg.clients[0].allowed_models.as_deref(),
+            Some(&["gpt-*".to_owned(), "fast".to_owned()][..])
+        );
+        assert_eq!(parse_str(VALID).unwrap().clients[0].allowed_models, None);
+
+        for bad in ["[]", "[\"\"]", "[\"  \"]"] {
+            let text = VALID.replace(
+                "api_key_env = \"GW_KEY_APP\"",
+                &format!("api_key_env = \"GW_KEY_APP\"\nallowed_models = {bad}"),
+            );
+            assert!(
+                matches!(parse_str(&text), Err(ConfigError::Invalid(_))),
+                "{bad}"
+            );
         }
     }
 

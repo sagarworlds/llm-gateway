@@ -2836,3 +2836,102 @@ async fn images_and_other_non_text_parts_are_refused_clearly() {
     );
     assert_eq!(upstream_calls(&upstream).await, 0);
 }
+
+// ---- Compatibility: per-client model allowlists -----------------------------------
+
+/// `test-client` may use only `gpt-4o-mini` and `claude-*`; `other` is unrestricted.
+async fn allowlist_gateway(upstream: &MockServer) -> TestGateway {
+    start_gateway_full(
+        upstream,
+        "allowed_models = [\"gpt-4o-mini\", \"claude-*\"]",
+        "[[clients]]\nid = \"other\"\napi_key_env = \"GW_TEST_KEY_OTHER\"\n",
+        vec![],
+    )
+    .await
+}
+
+fn chat_body_for(model: &str) -> Value {
+    let mut body = chat_body(false);
+    body["model"] = json!(model);
+    body
+}
+
+#[tokio::test]
+async fn clients_may_only_use_models_on_their_allowlist() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = allowlist_gateway(&upstream).await;
+
+    let allowed = gw
+        .chat(Some(GATEWAY_KEY), chat_body_for("gpt-4o-mini"))
+        .await;
+    assert_eq!(allowed.status(), 200);
+
+    let denied = gw.chat(Some(GATEWAY_KEY), chat_body_for("gpt-4o")).await;
+    assert_eq!(denied.status(), 403);
+    let body: Value = denied.json().await.unwrap();
+    assert_eq!(body["error"]["type"], "permission_error");
+    assert!(body["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("`gpt-4o`"));
+
+    // Only the allowed request reached the provider.
+    assert_eq!(upstream_calls(&upstream).await, 1);
+}
+
+#[tokio::test]
+async fn clients_without_an_allowlist_are_unrestricted() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = allowlist_gateway(&upstream).await;
+
+    assert_eq!(
+        gw.chat(Some(OTHER_KEY), chat_body_for("gpt-4o"))
+            .await
+            .status(),
+        200
+    );
+}
+
+#[tokio::test]
+async fn the_allowlist_is_checked_before_routing_and_streaming() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = allowlist_gateway(&upstream).await;
+
+    // An unknown model is a 404 for an unrestricted client but a 403 for a
+    // restricted one: the restriction is applied first and says why.
+    assert_eq!(
+        gw.chat(Some(OTHER_KEY), chat_body_for("mystery-1"))
+            .await
+            .status(),
+        404
+    );
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body_for("mystery-1"))
+            .await
+            .status(),
+        403
+    );
+
+    let mut streamed = chat_body_for("gpt-4o");
+    streamed["stream"] = json!(true);
+    assert_eq!(gw.chat(Some(GATEWAY_KEY), streamed).await.status(), 403);
+}
+
+#[tokio::test]
+async fn an_empty_allowlist_stops_startup_with_a_clear_message() {
+    for bad in ["allowed_models = []", "allowed_models = [\"\"]"] {
+        let config = write_config("127.0.0.1:0", "http://127.0.0.1:1", bad, "");
+        let output = gateway_command(&config)
+            .output()
+            .await
+            .expect("run gateway binary");
+        let _ = std::fs::remove_file(&config);
+
+        assert!(!output.status.success(), "{bad}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("allowed_models"), "stderr was: {stderr}");
+    }
+}

@@ -69,6 +69,9 @@ pub enum GatewayError {
     /// spec §6 table so the client sees the provider's actual complaint.
     #[error("request rejected by provider: {0}")]
     ProviderRejected(ProviderError),
+    /// The authenticated client may not use the requested model.
+    #[error("model `{model}` is not allowed for this client")]
+    ModelNotAllowed { model: String },
     /// The request took longer than the gateway's overall limit.
     #[error("request timed out")]
     Timeout,

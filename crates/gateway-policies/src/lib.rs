@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod cache;
 pub mod cache_key;
+pub mod model_access;
 pub mod pricing;
 pub mod rate_limit;
 pub mod redact;
@@ -13,6 +14,7 @@ pub mod usage_sqlite;
 pub use auth::StaticKeyAuthenticator;
 pub use cache::{MokaResponseCache, MAX_TTL};
 pub use cache_key::Sha256KeyStrategy;
+pub use model_access::ClientModelAllowlist;
 pub use pricing::{ConfigPricingTable, PriceEntry};
 pub use rate_limit::{ClientLimit, GovernorRateLimiter};
 pub use redact::{CustomPattern, RedactorError, RegexRedactor, BUILTIN_PATTERNS};

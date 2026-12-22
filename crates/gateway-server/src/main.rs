@@ -10,9 +10,9 @@ use gateway_core::{
     ClientId, Gateway, LlmProvider, ResponseCaching, RoutingPolicy, UsageMeter, UsageReader,
 };
 use gateway_policies::{
-    ClientLimit, ConfigPricingTable, CustomPattern, FirstMatchRouting, GovernorRateLimiter,
-    MokaResponseCache, PriceEntry, RegexRedactor, RoutingRule, RuleRouting, Sha256KeyStrategy,
-    SqliteUsageStore, StaticKeyAuthenticator,
+    ClientLimit, ClientModelAllowlist, ConfigPricingTable, CustomPattern, FirstMatchRouting,
+    GovernorRateLimiter, MokaResponseCache, PriceEntry, RegexRedactor, RoutingRule, RuleRouting,
+    Sha256KeyStrategy, SqliteUsageStore, StaticKeyAuthenticator,
 };
 use gateway_providers::{
     AnthropicProvider, AnthropicSettings, OllamaProvider, OllamaSettings, OpenAiProvider,
@@ -273,6 +273,15 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
         .collect();
     if !limits.is_empty() {
         gateway = gateway.with_rate_limiter(Arc::new(GovernorRateLimiter::new(limits)));
+    }
+
+    let allowlists: Vec<(String, Vec<String>)> = config
+        .clients
+        .iter()
+        .filter_map(|c| Some((c.id.clone(), c.allowed_models.clone()?)))
+        .collect();
+    if !allowlists.is_empty() {
+        gateway = gateway.with_model_policy(Arc::new(ClientModelAllowlist::new(allowlists)));
     }
 
     if let Some(redaction) = &config.redaction {

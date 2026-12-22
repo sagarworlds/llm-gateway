@@ -1,6 +1,6 @@
 //! The request flow. Contains no HTTP code.
 //!
-//! Stages: authenticate → rate limit → redact → cache lookup → route →
+//! Stages: authenticate → rate limit → model access → redact → cache lookup → route →
 //! provider → cache store → restore → usage metering. Optional stages are `Option`al trait objects on [`Gateway`]
 //! added with `with_*` methods, so new stages never change existing callers.
 
@@ -17,7 +17,9 @@ use crate::metering::{
     client_wants_usage, hide_usage, request_stream_usage, StreamCall, UsageMeter,
 };
 use crate::redaction::RedactionStage;
-use crate::traits::{Authenticator, LlmProvider, RateLimiter, Redactor, RoutingPolicy};
+use crate::traits::{
+    Authenticator, LlmProvider, ModelPolicy, RateLimiter, Redactor, RoutingPolicy,
+};
 use crate::types::{
     CachePreference, CacheStatus, ChatRequest, ChatResponse, ChatStream, ClientId, RedactionMap,
 };
@@ -53,6 +55,8 @@ pub struct Gateway {
     router: Arc<dyn RoutingPolicy>,
     /// `None` disables rate limiting.
     limiter: Option<Arc<dyn RateLimiter>>,
+    /// `None` lets every client use every model.
+    models: Option<Arc<dyn ModelPolicy>>,
     /// `None` disables usage metering.
     meter: Option<Arc<UsageMeter>>,
     /// `None` disables response caching.
@@ -68,10 +72,17 @@ impl Gateway {
             auth,
             router,
             limiter: None,
+            models: None,
             meter: None,
             caching: None,
             redaction: None,
         }
+    }
+
+    /// Restricts which models each client may request.
+    pub fn with_model_policy(mut self, policy: Arc<dyn ModelPolicy>) -> Self {
+        self.models = Some(policy);
+        self
     }
 
     /// Enables per-client rate limiting.
@@ -155,6 +166,17 @@ impl Gateway {
         req: &ChatRequest,
     ) -> Result<GatewayReply, GatewayError> {
         validate(req).inspect_err(|err| log_gateway_error(ctx, &req.model, err))?;
+        // Before redaction, the cache and routing, so a cached answer or an
+        // unrouted alias can never be a way around a client's restrictions.
+        if let Some(policy) = &self.models {
+            if !policy.allows(&ctx.client, &req.model) {
+                let err = GatewayError::ModelNotAllowed {
+                    model: req.model.clone(),
+                };
+                log_gateway_error(ctx, &req.model, &err);
+                return Err(err);
+            }
+        }
         let started = Instant::now();
 
         // Mask before anything else sees the request: cache keys, providers
@@ -596,6 +618,33 @@ mod tests {
             req.extra.insert(key.into(), value);
             assert!(gw.handle(&ctx, &req).await.is_ok(), "{key} off value");
         }
+    }
+
+    /// Allows only the model named "ok".
+    struct OnlyOk;
+    impl ModelPolicy for OnlyOk {
+        fn allows(&self, _: &ClientId, model: &str) -> bool {
+            model == "ok"
+        }
+    }
+
+    #[tokio::test]
+    async fn disallowed_models_are_refused_before_any_provider_is_called() {
+        let provider = Arc::new(CountingProvider::default());
+        let gw = gateway(vec![provider.clone()]).with_model_policy(Arc::new(OnlyOk));
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+
+        let mut denied = request(false);
+        denied.model = "secret-model".into();
+        assert!(matches!(
+            gw.handle(&ctx, &denied).await,
+            Err(GatewayError::ModelNotAllowed { model }) if model == "secret-model"
+        ));
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+
+        let mut allowed = request(false);
+        allowed.model = "ok".into();
+        assert!(gw.handle(&ctx, &allowed).await.is_ok());
     }
 
     #[tokio::test]
