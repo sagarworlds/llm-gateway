@@ -83,6 +83,14 @@ impl Gateway {
         self
     }
 
+    /// Whether `client` may request `model` (always true without a policy).
+    /// Used to show each client only the models it can actually use.
+    pub fn is_model_allowed(&self, client: &ClientId, model: &str) -> bool {
+        self.models
+            .as_ref()
+            .is_none_or(|policy| policy.allows(client, model))
+    }
+
     /// Enables per-client rate limiting.
     pub fn with_rate_limiter(mut self, limiter: Arc<dyn RateLimiter>) -> Self {
         self.limiter = Some(limiter);

@@ -15,6 +15,9 @@ log_format = "json"             # or "text" for development
 [[clients]]
 id = "resume-tailor"
 api_key_env = "GW_KEY_RESUME_TAILOR"
+# Optional: models this client may request (globs, matched against the name as
+# requested). Omit to allow every model. Other models get 403.
+# allowed_models = ["fast", "gpt-4o-mini"]
 # Optional token bucket: `burst` requests at once, refilling at this rate.
 # Omit to leave the client unthrottled.
 rate_limit = { requests_per_minute = 60, burst = 10 }
@@ -51,6 +54,13 @@ models = ["llama*", "qwen*"]   # Ollama needs no api_key_env
 rules = [
   { model = "claude-*", providers = ["anthropic"] },
   # { model = "gpt-*", providers = ["openai", "another-openai-compatible"] },
+  #
+  # An alias: clients ask for "fast"; each provider is asked for a model it
+  # serves, and the same provider may repeat with a different model.
+  # { model = "fast", providers = [
+  #     { provider = "openai", model = "gpt-4o-mini" },
+  #     { provider = "ollama", model = "llama3.1" },
+  # ]},
 ]
 
 # --- Usage metering ------------------------------------------------------------

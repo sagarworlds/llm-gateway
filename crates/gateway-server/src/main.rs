@@ -20,7 +20,7 @@ use gateway_providers::{
     OpenAiSettings,
 };
 use gateway_server::config::{self, LogFormat, ProviderKind, ResolvedConfig};
-use gateway_server::{AdminState, HttpSettings};
+use gateway_server::{AdminState, HttpSettings, ModelCatalog};
 use tracing_subscriber::EnvFilter;
 
 /// Connect timeout for upstream connections; per-call timeouts are per provider.
@@ -51,7 +51,14 @@ async fn run() -> Result<(), String> {
         request_timeout: config.request_timeout,
         stream_idle_timeout: config.stream_idle_timeout,
     };
-    let app = gateway_server::router(Arc::new(gateway), admin, settings);
+    let catalog = ModelCatalog::build(
+        config
+            .providers
+            .iter()
+            .map(|p| (p.name.as_str(), p.models.as_slice())),
+        config.routing_rules.iter().map(|r| r.model.as_str()),
+    );
+    let app = gateway_server::router(Arc::new(gateway), admin, settings, catalog);
 
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await

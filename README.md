@@ -18,6 +18,7 @@ Written in Rust. One static binary, one TOML config file, three providers
 - [Configuration](#configuration)
 - [Features](#features)
   - [Providers, routing and fallback](#providers-routing-and-fallback)
+  - [Model aliases and access](#model-aliases-and-access)
   - [PII redaction](#pii-redaction)
   - [Response cache](#response-cache)
   - [Rate limiting](#rate-limiting)
@@ -59,6 +60,11 @@ translates to and from each provider's native API, streaming included.
   non-streaming, served by OpenAI, Anthropic or Ollama upstreams.
 - Glob routing rules with ordered fallback on retryable errors; the
   `X-Gateway-Provider` response header names the provider that answered.
+- Model aliases and per-provider model names: a rule can map `fast` to a
+  different real model for each provider, including a cheaper model on the
+  same provider as a fallback.
+- `GET /v1/models`, filtered to what the calling client may use.
+- Per-client model allowlists (`allowed_models`).
 - Per-client gateway API keys; upstream keys never leave the server.
 - Per-client rate limiting (token bucket; `429` with `Retry-After`).
 - PII redaction before the upstream call and restoration in the response,
@@ -77,8 +83,8 @@ translates to and from each provider's native API, streaming included.
 ## Proposed
 
 - Caching of streamed responses.
-- Translation of tool calls between providers (today only plain text
-  messages are translated).
+- Tool calling (today requests that use it are refused with a clear `400`;
+  only plain text messages are translated).
 - Redis-backed cache and rate limiter for multi-instance deployments.
 - Per-client budgets with a hard cut-off.
 
@@ -177,6 +183,7 @@ commented starting point is in [`config.example.toml`](config.example.toml).
 | `id` | required | Client name, used in usage records and logs. |
 | `api_key_env` | required | Environment variable holding the client's key. |
 | `rate_limit` | none | `{ requests_per_minute, burst }`; see [Rate limiting](#rate-limiting). |
+| `allowed_models` | any model | Globs of model names this client may request; see [Model aliases and access](#model-aliases-and-access). |
 
 `[[providers]]`
 
@@ -221,8 +228,10 @@ rules = [
 
 **Routing.** The first rule whose `model` glob matches selects the providers,
 in order. A provider named in a rule is used even if its own `models` list
-does not match, and the model name is sent to it unchanged, so that provider
-must know the name. Models that match no rule go to every provider whose
+does not match. By default the model name is sent to it unchanged, so that
+provider must know the name; a target written as
+`{ provider = "...", model = "..." }` sends that name instead (see
+[Model aliases and access](#model-aliases-and-access)). Models that match no rule go to every provider whose
 `models` list matches, in config order. Without a `[routing]` section that is
 all the routing there is.
 
@@ -244,6 +253,9 @@ connection errors, `429` and `5xx`.
   after that arrives as an error event and the stream ends.
 - Usage is recorded under the provider that actually answered.
 
+Connections to HTTPS providers use HTTP/2 when the provider supports it, so
+many concurrent requests can share one connection.
+
 **Translation notes.**
 
 - Anthropic: system messages become the top-level `system` field. `max_tokens`
@@ -256,8 +268,66 @@ connection errors, `429` and `5xx`.
   `seed` and `stop` move under `options`. Token counts come from
   `prompt_eval_count` and `eval_count`; when Ollama omits them, no usage is
   recorded.
-- Only plain text messages are translated. Tool calls, images and other
-  content types are not.
+- Only plain text is translated. `content` may be a string or an array of
+  `text` parts (joined with newlines), and the `developer` role is treated as
+  `system`. Images and other part types get a `400`, and so does any request
+  that uses tool calling (`tools`, `functions`, `tool_choice`,
+  `function_call`; `tool_choice: "none"` and empty `tools` are fine), because
+  tool calls in a reply cannot be represented and would otherwise be lost.
+- `response_format` is passed to OpenAI-kind providers only; Anthropic and
+  Ollama do not receive it.
+
+### Model aliases and access
+
+**Aliases and per-provider names.** A routing target can name the model to ask
+that provider for. A rule whose `model` has no wildcard is an alias:
+
+```toml
+[routing]
+rules = [
+  # "fast" is the name clients use; each provider is asked for a model it serves.
+  { model = "fast", providers = [
+      { provider = "openai", model = "gpt-4o-mini" },
+      { provider = "ollama", model = "llama3.1" },       # fallback, different name
+  ]},
+  # The same provider twice: fall back to a cheaper model.
+  { model = "smart", providers = [
+      { provider = "openai", model = "gpt-4o" },
+      { provider = "openai", model = "gpt-4o-mini" },
+  ]},
+]
+```
+
+Plain names (`providers = ["openai", "ollama"]`) keep working. Listing the
+same provider twice is allowed only with different models. Usage, prices and
+the cache work with the model actually sent upstream: price an alias by the real
+model (`"openai/gpt-4o-mini"`), and cache hits count under the same name as the
+original call. The response's `model` field is whatever the provider reports.
+
+**Per-client access.** Give a client `allowed_models` (globs, matched against
+the model name as the client requests it) to restrict it:
+
+```toml
+[[clients]]
+id = "intern-bot"
+api_key_env = "GW_KEY_INTERN"
+allowed_models = ["fast", "gpt-4o-mini"]   # the alias, and one concrete model
+```
+
+Any other model gets `403` with `permission_error`. The check runs before
+redaction, the cache and routing, so nothing can get around it. Because it
+matches the requested name, allowing `fast` does not allow the model behind it.
+A client without `allowed_models` can use any model, and an empty list is a
+startup error (it would lock the client out of everything).
+
+**Model list.** `GET /v1/models` returns an OpenAI-style list of the models the
+calling client may use. It lists exact names from your config: aliases (rule
+`model` values without a wildcard) and provider `models` entries without a
+wildcard. Wildcard entries such as `gpt-*` cannot be enumerated, so they are
+not listed, although requests for matching names still work. To make a model
+discoverable, name it exactly, e.g. `models = ["gpt-4o-mini", "gpt-*"]`.
+Aliases show `owned_by: "gateway"`. The endpoint needs a gateway key and counts
+toward the client's rate limit.
 
 ### PII redaction
 
@@ -382,6 +452,7 @@ client, provider and model.
 |---|---|---|
 | `GET /health` | none | Liveness probe. Returns `{"status":"ok"}`. |
 | `POST /v1/chat/completions` | gateway key | OpenAI chat completions, streaming or not. |
+| `GET /v1/models` | gateway key | Models the caller may use; see [Model aliases and access](#model-aliases-and-access). |
 | `GET /admin/usage` | admin key | Usage totals. Exists only when `[usage]` and `[admin]` are configured. |
 
 Authenticate with `Authorization: Bearer <key>`.
@@ -402,8 +473,9 @@ Errors use the OpenAI JSON shape, `{"error": {"message", "type", ...}}`.
 
 | Status | `error.type` | When |
 |---|---|---|
-| `400` | `invalid_request_error` | Malformed request, or a provider rejected it (`400`/`422`). |
+| `400` | `invalid_request_error` | Malformed request, tool calling or unsupported content, `n` above 1, or a provider rejected it (`400`/`422`). |
 | `401` | `authentication_error` | Missing or unknown API key. |
+| `403` | `permission_error` | The client's `allowed_models` does not include the requested model. |
 | `404` | `model_not_found` | No provider serves the model, or a provider reports it unknown. |
 | `413` | `invalid_request_error` | Request body larger than `max_body_bytes`. |
 | `429` | `rate_limit_error` | Client over its rate limit. |

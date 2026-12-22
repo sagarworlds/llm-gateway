@@ -3111,3 +3111,121 @@ async fn a_routing_target_naming_an_unknown_provider_stops_startup() {
         "stderr was: {stderr}"
     );
 }
+
+// ---- Compatibility: GET /v1/models --------------------------------------------------
+
+/// Two providers listing some exact names and some globs, plus one alias.
+fn model_providers(openai: &MockServer, ollama: &MockServer) -> [String; 2] {
+    [
+        openai_provider("openai", openai, "\"gpt-4o-mini\", \"gpt-*\""),
+        ollama_provider("ollama", ollama, "\"llama3.1\", \"qwen*\""),
+    ]
+}
+
+const FAST_ALIAS: &str = "\n[routing]\nrules = [{ model = \"fast\", providers = \
+    [{ provider = \"openai\", model = \"gpt-4o-mini\" }] }]\n";
+
+async fn get_models(gw: &TestGateway, key: Option<&str>) -> reqwest::Response {
+    let mut req = gw.http.get(format!("{}/v1/models", gw.base));
+    if let Some(key) = key {
+        req = req.bearer_auth(key);
+    }
+    req.send().await.expect("gateway reachable")
+}
+
+fn listed(body: &Value) -> Vec<(String, String)> {
+    body["data"]
+        .as_array()
+        .expect("data array")
+        .iter()
+        .map(|m| {
+            (
+                m["id"].as_str().unwrap().to_owned(),
+                m["owned_by"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn models_lists_exact_names_and_aliases_but_not_globs() {
+    let (openai, ollama) = (MockServer::start().await, MockServer::start().await);
+    let gw = start_with_providers(&model_providers(&openai, &ollama), FAST_ALIAS).await;
+
+    let resp = get_models(&gw, Some(GATEWAY_KEY)).await;
+
+    assert_eq!(resp.status(), 200);
+    assert!(resp.headers().contains_key("x-request-id"));
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["object"], "list");
+    assert_eq!(body["data"][0]["object"], "model");
+    // Sorted by id; `gpt-*` and `qwen*` cannot be enumerated and are left out.
+    assert_eq!(
+        listed(&body),
+        [
+            ("fast".to_owned(), "gateway".to_owned()),
+            ("gpt-4o-mini".to_owned(), "openai".to_owned()),
+            ("llama3.1".to_owned(), "ollama".to_owned()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn models_requires_a_valid_gateway_key() {
+    let (openai, ollama) = (MockServer::start().await, MockServer::start().await);
+    let gw = start_with_providers(&model_providers(&openai, &ollama), FAST_ALIAS).await;
+
+    for key in [None, Some("wrong-key")] {
+        let resp = get_models(&gw, key).await;
+        assert_eq!(resp.status(), 401, "key = {key:?}");
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(body["error"]["type"], "authentication_error");
+    }
+}
+
+#[tokio::test]
+async fn models_shows_each_client_only_what_it_may_use() {
+    let (openai, ollama) = (MockServer::start().await, MockServer::start().await);
+    let providers = model_providers(&openai, &ollama).concat();
+    let gw = start_gateway_text(
+        |listen| {
+            // `test-client` may use only the alias; `other` is unrestricted.
+            let header = gateway_header(listen).replace(
+                "api_key_env = \"GW_TEST_KEY\"\n",
+                "api_key_env = \"GW_TEST_KEY\"\nallowed_models = [\"fast\"]\n",
+            );
+            format!(
+                "{header}{providers}{FAST_ALIAS}\n[[clients]]\nid = \"other\"\n\
+                 api_key_env = \"GW_TEST_KEY_OTHER\"\n"
+            )
+        },
+        vec![],
+    )
+    .await;
+
+    let restricted: Value = get_models(&gw, Some(GATEWAY_KEY))
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        listed(&restricted),
+        [("fast".to_owned(), "gateway".to_owned())]
+    );
+
+    let unrestricted: Value = get_models(&gw, Some(OTHER_KEY)).await.json().await.unwrap();
+    assert_eq!(unrestricted["data"].as_array().unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn models_is_an_empty_list_when_every_name_is_a_glob() {
+    let upstream = MockServer::start().await;
+    let gw = start_gateway(&upstream).await; // the harness provider only has `gpt-*`
+
+    let resp = get_models(&gw, Some(GATEWAY_KEY)).await;
+    assert_eq!(resp.status(), 200);
+    assert_eq!(
+        resp.json::<Value>().await.unwrap(),
+        json!({ "object": "list", "data": [] })
+    );
+}

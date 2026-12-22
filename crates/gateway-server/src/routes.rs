@@ -18,6 +18,7 @@ use serde_json::json;
 
 use crate::admin::AdminState;
 use crate::api_error::ApiError;
+use crate::catalog::{list_json, ModelCatalog};
 use crate::middleware::{enforce_timeout, request_context, HttpSettings, RequestId};
 use crate::sse::{response_to_json, to_sse_events, SseOptions};
 
@@ -34,11 +35,21 @@ const PROVIDER_HEADER: HeaderName = HeaderName::from_static("x-gateway-provider"
 ///
 /// Every route gets a request id, a logging span and an access-log line, and
 /// is subject to the overall request timeout (`settings`).
-pub fn router(gateway: Arc<Gateway>, admin: Option<AdminState>, settings: HttpSettings) -> Router {
+pub fn router(
+    gateway: Arc<Gateway>,
+    admin: Option<AdminState>,
+    settings: HttpSettings,
+    catalog: ModelCatalog,
+) -> Router {
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/v1/chat/completions", post(chat_completions))
-        .with_state(ChatState { gateway, settings });
+        .route("/v1/models", get(list_models))
+        .with_state(ChatState {
+            gateway,
+            settings,
+            catalog: Arc::new(catalog),
+        });
     if let Some(admin) = admin {
         app = app.merge(crate::admin::routes(admin));
     }
@@ -53,6 +64,29 @@ pub fn router(gateway: Arc<Gateway>, admin: Option<AdminState>, settings: HttpSe
 struct ChatState {
     gateway: Arc<Gateway>,
     settings: HttpSettings,
+    catalog: Arc<ModelCatalog>,
+}
+
+/// `GET /v1/models`: the models this caller can use, as an OpenAI list.
+///
+/// Requires a gateway key (like OpenAI's own endpoint) and counts against the
+/// caller's rate limit. Names the caller's `allowed_models` rule out are left
+/// out, so clients never see models they cannot use.
+async fn list_models(
+    State(state): State<ChatState>,
+    Extension(RequestId(request_id)): Extension<RequestId>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let ctx = state
+        .gateway
+        .authenticate(&request_id, bearer_token(&headers))?;
+    tracing::Span::current().record("client", ctx.client.0.as_str());
+    let visible = state
+        .catalog
+        .entries()
+        .iter()
+        .filter(|entry| state.gateway.is_model_allowed(&ctx.client, &entry.id));
+    Ok(Json(list_json(visible)))
 }
 
 async fn health() -> Json<serde_json::Value> {
