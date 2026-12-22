@@ -67,10 +67,66 @@ pub struct RoutingConfig {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RoutingRuleConfig {
-    /// Glob over the requested model name.
+    /// Glob over the requested model name. A name without wildcards works as
+    /// an alias (`fast`).
     pub model: String,
-    /// Provider names, first = preferred, the rest = fallbacks.
-    pub providers: Vec<String>,
+    /// Targets, first = preferred, the rest = fallbacks.
+    pub providers: Vec<RoutingTargetConfig>,
+}
+
+/// A routing target: a provider name, or a provider plus the model name to
+/// ask it for (`{ provider = "ollama", model = "llama3.1" }`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoutingTargetConfig {
+    pub provider: String,
+    /// Sent to the provider instead of the requested model name.
+    pub model: Option<String>,
+}
+
+/// The table form of a target.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetWithModel {
+    provider: String,
+    model: String,
+}
+
+impl<'de> Deserialize<'de> for RoutingTargetConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error, MapAccess, Visitor};
+
+        const EXPECTED: &str = "a provider name, or { provider = \"...\", model = \"...\" }";
+
+        struct TargetVisitor;
+        impl<'de> Visitor<'de> for TargetVisitor {
+            type Value = RoutingTargetConfig;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(EXPECTED)
+            }
+
+            fn visit_str<E: Error>(self, name: &str) -> Result<Self::Value, E> {
+                Ok(RoutingTargetConfig {
+                    provider: name.to_owned(),
+                    model: None,
+                })
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                // Reuses the struct's field checking, so a typo such as
+                // `modle = ...` is named in the error.
+                let target = TargetWithModel::deserialize(
+                    serde::de::value::MapAccessDeserializer::new(map),
+                )?;
+                Ok(RoutingTargetConfig {
+                    provider: target.provider,
+                    model: Some(target.model),
+                })
+            }
+        }
+
+        deserializer.deserialize_any(TargetVisitor)
+    }
 }
 
 /// `[redaction]` section.
@@ -281,7 +337,7 @@ pub struct ResolvedProvider {
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResolvedRoutingRule {
     pub model: String,
-    pub providers: Vec<String>,
+    pub targets: Vec<RoutingTargetConfig>,
 }
 
 /// A custom redaction pattern, as configured.
@@ -458,7 +514,7 @@ impl Config {
                         .into_iter()
                         .map(|rule| ResolvedRoutingRule {
                             model: rule.model,
-                            providers: rule.providers,
+                            targets: rule.providers,
                         })
                         .collect()
                 })
@@ -594,17 +650,27 @@ impl Config {
                     rule.model
                 )));
             }
+            // The same provider may appear again only with a different model
+            // (for example a cheaper one as a fallback); an identical target
+            // twice could never behave differently.
             let mut seen = HashSet::new();
-            for name in &rule.providers {
+            for target in &rule.providers {
+                let name = &target.provider;
                 if !known.contains(name.as_str()) {
                     return Err(ConfigError::Invalid(format!(
                         "{at} (`{}`) names unknown provider `{name}`",
                         rule.model
                     )));
                 }
-                if !seen.insert(name.as_str()) {
+                if target.model.as_deref().is_some_and(|m| m.trim().is_empty()) {
                     return Err(ConfigError::Invalid(format!(
-                        "{at} (`{}`) lists provider `{name}` twice",
+                        "{at} (`{}`): the model for provider `{name}` must not be empty",
+                        rule.model
+                    )));
+                }
+                if !seen.insert((name.as_str(), target.model.as_deref())) {
+                    return Err(ConfigError::Invalid(format!(
+                        "{at} (`{}`) lists provider `{name}` twice with the same model",
                         rule.model
                     )));
                 }
@@ -1088,6 +1154,58 @@ mod tests {
         ));
     }
 
+    fn target(provider: &str, model: Option<&str>) -> RoutingTargetConfig {
+        RoutingTargetConfig {
+            provider: provider.into(),
+            model: model.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn routing_targets_may_name_a_model_for_that_provider() {
+        let text = format!(
+            "{VALID}{THREE_PROVIDERS}\n[routing]\nrules = [\n\
+             {{ model = \"fast\", providers = [\"openai\", {{ provider = \"ollama\", model = \"llama3.1\" }}] }},\n]\n"
+        );
+        let cfg = parse(&text, "t", &env_all).unwrap();
+        assert_eq!(
+            cfg.routing_rules[0].targets,
+            [target("openai", None), target("ollama", Some("llama3.1"))]
+        );
+    }
+
+    #[test]
+    fn the_same_provider_may_repeat_with_different_models() {
+        let text = format!(
+            "{VALID}\n[routing]\nrules = [{{ model = \"smart\", providers = [\
+             {{ provider = \"openai\", model = \"gpt-4o\" }}, \
+             {{ provider = \"openai\", model = \"gpt-4o-mini\" }}] }}]\n"
+        );
+        assert!(parse_str(&text).is_ok());
+    }
+
+    #[test]
+    fn malformed_routing_targets_are_named_in_the_error() {
+        for (target, expected) in [
+            // A typo in a field name.
+            ("{ provider = \"openai\", modle = \"x\" }", "modle"),
+            // Missing model in the table form.
+            ("{ provider = \"openai\" }", "model"),
+            // Neither a string nor a table.
+            ("5", "a provider name, or"),
+        ] {
+            let text = format!(
+                "{VALID}\n[routing]\nrules = [{{ model = \"x\", providers = [{target}] }}]\n"
+            );
+            match parse_str(&text) {
+                Err(ConfigError::Parse { source, .. }) => {
+                    assert!(source.to_string().contains(expected), "{target}: {source}");
+                }
+                other => panic!("expected a parse error for {target}, got {other:?}"),
+            }
+        }
+    }
+
     #[test]
     fn parses_routing_rules_in_order() {
         let text = format!(
@@ -1101,11 +1219,11 @@ mod tests {
             [
                 ResolvedRoutingRule {
                     model: "claude-*".into(),
-                    providers: vec!["anthropic".into()]
+                    targets: vec![target("anthropic", None)]
                 },
                 ResolvedRoutingRule {
                     model: "gpt-*".into(),
-                    providers: vec!["openai".into(), "ollama".into()]
+                    targets: vec![target("openai", None), target("ollama", None)]
                 },
             ]
         );
@@ -1122,6 +1240,14 @@ mod tests {
             (
                 "{ model = \" \", providers = [\"openai\"] }",
                 "`model` must not be empty",
+            ),
+            (
+                "{ model = \"x\", providers = [{ provider = \"openai\", model = \" \" }] }",
+                "model for provider `openai` must not be empty",
+            ),
+            (
+                "{ model = \"x\", providers = [{ provider = \"openai\", model = \"m\" }, { provider = \"openai\", model = \"m\" }] }",
+                "twice with the same model",
             ),
             (
                 "{ model = \"gpt-*\", providers = [\"openai\", \"openai\"] }",

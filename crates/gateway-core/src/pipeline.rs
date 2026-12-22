@@ -17,9 +17,7 @@ use crate::metering::{
     client_wants_usage, hide_usage, request_stream_usage, StreamCall, UsageMeter,
 };
 use crate::redaction::RedactionStage;
-use crate::traits::{
-    Authenticator, LlmProvider, ModelPolicy, RateLimiter, Redactor, RoutingPolicy,
-};
+use crate::traits::{Authenticator, Candidate, ModelPolicy, RateLimiter, Redactor, RoutingPolicy};
 use crate::types::{
     CachePreference, CacheStatus, ChatRequest, ChatResponse, ChatStream, ClientId, RedactionMap,
 };
@@ -193,8 +191,11 @@ impl Gateway {
                 CacheLookup::Hit(resp) => {
                     let resp = self.restore(resp, &map);
                     if let (Some(meter), Some(usage)) = (&self.meter, resp.usage) {
+                        // Under the name the provider was asked for, so a hit
+                        // lands in the same usage row group as the miss did.
+                        let model = self.upstream_model_for(req, &resp.provider);
                         meter
-                            .record_cache_hit(ctx, &resp.provider, &req.model, usage, started)
+                            .record_cache_hit(ctx, &resp.provider, &model, usage, started)
                             .await;
                     }
                     return Ok(GatewayReply {
@@ -266,6 +267,19 @@ impl Gateway {
         }
     }
 
+    /// The model name `provider` is asked for when routing `req`: the rule's
+    /// override if there is one, otherwise the requested name.
+    fn upstream_model_for(&self, req: &ChatRequest, provider: &str) -> String {
+        self.router
+            .candidates(req)
+            .iter()
+            .find(|c| c.provider.name() == provider)
+            .map_or_else(
+                || req.model.clone(),
+                |c| c.upstream_model(&req.model).to_owned(),
+            )
+    }
+
     /// Tries each candidate in order until one answers. Only retryable
     /// failures move on to the next candidate; anything else ends the chain
     /// (see [`final_error`] for what is reported).
@@ -273,14 +287,17 @@ impl Gateway {
         &self,
         ctx: &RequestContext,
         req: &ChatRequest,
-        candidates: &[Arc<dyn LlmProvider>],
+        candidates: &[Candidate],
         started: Instant,
     ) -> Result<ChatResponse, GatewayError> {
         let mut failures = Vec::new();
-        for provider in candidates {
-            match provider.complete(req).await {
+        for candidate in candidates {
+            // Each provider is asked for the model name it serves.
+            let upstream = candidate.request_for(req);
+            match candidate.provider.complete(&upstream).await {
                 Ok(resp) => {
-                    self.record_usage(ctx, req, &resp, started).await;
+                    self.record_usage(ctx, &upstream.model, &resp, started)
+                        .await;
                     return Ok(resp);
                 }
                 Err(err) => {
@@ -300,7 +317,7 @@ impl Gateway {
     async fn record_usage(
         &self,
         ctx: &RequestContext,
-        req: &ChatRequest,
+        model: &str,
         resp: &ChatResponse,
         started: Instant,
     ) {
@@ -310,14 +327,14 @@ impl Gateway {
         match resp.usage {
             Some(usage) => {
                 meter
-                    .record(ctx, &resp.provider, &req.model, usage, started)
+                    .record(ctx, &resp.provider, model, usage, started)
                     .await;
             }
             None => tracing::warn!(
                 request_id = %ctx.request_id,
                 client = %ctx.client.0,
                 provider = %resp.provider,
-                model = %req.model,
+                model,
                 "provider response has no usage; nothing recorded"
             ),
         }
@@ -331,7 +348,7 @@ impl Gateway {
         &self,
         ctx: &RequestContext,
         req: &ChatRequest,
-        candidates: &[Arc<dyn LlmProvider>],
+        candidates: &[Candidate],
         started: Instant,
         map: Arc<RedactionMap>,
     ) -> Result<(ChatStream, String), GatewayError> {
@@ -342,8 +359,10 @@ impl Gateway {
         };
 
         let mut failures = Vec::new();
-        for provider in candidates {
-            let mut stream = match open_stream(provider.as_ref(), &upstream_req).await {
+        for candidate in candidates {
+            let provider = &candidate.provider;
+            let sent = candidate.request_for(&upstream_req);
+            let mut stream = match open_stream(provider.as_ref(), &sent).await {
                 Ok(stream) => stream,
                 Err(err) => {
                     log_provider_failure(ctx, &req.model, &err);
@@ -363,7 +382,9 @@ impl Gateway {
                 let call = StreamCall {
                     ctx: ctx.clone(),
                     provider: provider.name().to_owned(),
-                    model: req.model.clone(),
+                    // The name the provider was asked for, which is what
+                    // prices and usage reports are keyed by.
+                    model: sent.model.clone(),
                     started,
                 };
                 stream = meter.clone().wrap_stream(stream, call, client_wants_usage);
@@ -525,15 +546,18 @@ mod tests {
         }
     }
 
-    struct Routes(Vec<Arc<dyn LlmProvider>>);
+    struct Routes(Vec<Candidate>);
     impl RoutingPolicy for Routes {
-        fn candidates(&self, _: &ChatRequest) -> Vec<Arc<dyn LlmProvider>> {
+        fn candidates(&self, _: &ChatRequest) -> Vec<Candidate> {
             self.0.clone()
         }
     }
 
     fn gateway(providers: Vec<Arc<dyn LlmProvider>>) -> Gateway {
-        Gateway::new(Arc::new(FixedAuth), Arc::new(Routes(providers)))
+        Gateway::new(
+            Arc::new(FixedAuth),
+            Arc::new(Routes(providers.into_iter().map(Candidate::new).collect())),
+        )
     }
 
     fn request(stream: bool) -> ChatRequest {
@@ -1215,5 +1239,134 @@ mod tests {
             "the error is delivered in-stream"
         );
         assert_eq!(secondary.calls(), 0);
+    }
+
+    // ---- per-candidate model names ----
+
+    /// Records the model name each call asked it for, then answers or fails.
+    struct ModelSpy {
+        name: &'static str,
+        fail: bool,
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl ModelSpy {
+        fn new(name: &'static str, fail: bool) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                fail,
+                seen: Mutex::new(Vec::new()),
+            })
+        }
+        fn seen(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for ModelSpy {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn supports_model(&self, _: &str) -> bool {
+            true
+        }
+        async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+            self.seen.lock().unwrap().push(req.model.clone());
+            if self.fail {
+                return Err(ProviderError {
+                    provider: self.name.into(),
+                    status: Some(503),
+                    message: "down".into(),
+                    detail: None,
+                    retryable: true,
+                });
+            }
+            Ok(ChatResponse {
+                id: "1".into(),
+                model: req.model.clone(),
+                provider: self.name.into(),
+                content: "ok".into(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+            })
+        }
+        async fn stream(&self, req: &ChatRequest) -> Result<ChatStream, ProviderError> {
+            self.seen.lock().unwrap().push(req.model.clone());
+            if self.fail {
+                return Err(ProviderError {
+                    provider: self.name.into(),
+                    status: Some(503),
+                    message: "down".into(),
+                    detail: None,
+                    retryable: true,
+                });
+            }
+            Ok(Box::pin(futures::stream::iter(vec![Ok(ChatChunk {
+                content: Some("ok".into()),
+                ..Default::default()
+            })])))
+        }
+    }
+
+    fn gateway_with_candidates(candidates: Vec<Candidate>) -> Gateway {
+        Gateway::new(Arc::new(FixedAuth), Arc::new(Routes(candidates)))
+    }
+
+    #[tokio::test]
+    async fn each_candidate_is_asked_for_its_own_model_name() {
+        let primary = ModelSpy::new("primary", true);
+        let backup = ModelSpy::new("backup", false);
+        let gw = gateway_with_candidates(vec![
+            Candidate::with_model(primary.clone(), "gpt-4o"),
+            Candidate::with_model(backup.clone(), "llama3.1"),
+        ]);
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+
+        let mut req = request(false);
+        req.model = "fast".into();
+        let reply = gw.handle(&ctx, &req).await.unwrap();
+
+        assert_eq!(reply.provider, "backup");
+        assert_eq!(primary.seen(), ["gpt-4o"]);
+        assert_eq!(backup.seen(), ["llama3.1"]);
+        assert_eq!(req.model, "fast", "the caller's request is not modified");
+    }
+
+    #[tokio::test]
+    async fn streams_also_use_the_candidates_model_name() {
+        let primary = ModelSpy::new("primary", true);
+        let backup = ModelSpy::new("backup", false);
+        let gw = gateway_with_candidates(vec![
+            Candidate::with_model(primary.clone(), "big"),
+            Candidate::new(backup.clone()),
+        ]);
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+
+        let mut req = request(true);
+        req.model = "requested".into();
+        let reply = gw.handle(&ctx, &req).await.unwrap();
+
+        assert_eq!(reply.provider, "backup");
+        assert_eq!(primary.seen(), ["big"]);
+        assert_eq!(
+            backup.seen(),
+            ["requested"],
+            "no override: sent as requested"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_same_provider_can_be_tried_twice_with_different_models() {
+        // "Fall back to a cheaper model on the same provider."
+        let provider = ModelSpy::new("openai", false);
+        let gw = gateway_with_candidates(vec![
+            Candidate::with_model(provider.clone(), "gpt-4o"),
+            Candidate::with_model(provider.clone(), "gpt-4o-mini"),
+        ]);
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+        assert!(gw.handle(&ctx, &request(false)).await.is_ok());
+        // The first candidate answered, so the second is never tried.
+        assert_eq!(provider.seen(), ["gpt-4o"]);
     }
 }

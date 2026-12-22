@@ -1,6 +1,7 @@
 //! Narrow, object-safe traits for every pipeline stage. All are used as
 //! `Arc<dyn Trait>`; add behaviour by adding an implementation.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -34,10 +35,57 @@ pub trait LlmProvider: Send + Sync {
     async fn stream(&self, req: &ChatRequest) -> Result<ChatStream, ProviderError>;
 }
 
+/// A provider chosen to serve a request, and the model name to ask it for.
+///
+/// Routing can map the model a client asked for (an alias like `fast`, or a
+/// name another provider uses) to the name this provider actually serves.
+#[derive(Clone)]
+pub struct Candidate {
+    pub provider: Arc<dyn LlmProvider>,
+    /// Model name to send to this provider instead of the requested one.
+    pub model: Option<String>,
+}
+
+impl Candidate {
+    /// A provider that is sent the model name exactly as requested.
+    pub fn new(provider: Arc<dyn LlmProvider>) -> Self {
+        Self {
+            provider,
+            model: None,
+        }
+    }
+
+    /// A provider that is sent `model` whatever the client asked for.
+    pub fn with_model(provider: Arc<dyn LlmProvider>, model: impl Into<String>) -> Self {
+        Self {
+            provider,
+            model: Some(model.into()),
+        }
+    }
+
+    /// The model name this candidate is asked for, given what was requested.
+    pub fn upstream_model<'a>(&'a self, requested: &'a str) -> &'a str {
+        self.model.as_deref().unwrap_or(requested)
+    }
+
+    /// The request to send to this candidate: `req` itself when no model is
+    /// overridden (no copy), otherwise a copy with the model replaced.
+    pub fn request_for<'a>(&self, req: &'a ChatRequest) -> Cow<'a, ChatRequest> {
+        match &self.model {
+            Some(model) if *model != req.model => {
+                let mut copy = req.clone();
+                copy.model.clone_from(model);
+                Cow::Owned(copy)
+            }
+            _ => Cow::Borrowed(req),
+        }
+    }
+}
+
 /// Chooses which providers may serve a request.
 pub trait RoutingPolicy: Send + Sync {
     /// Ordered list: first is preferred, the rest are fallbacks.
-    fn candidates(&self, req: &ChatRequest) -> Vec<Arc<dyn LlmProvider>>;
+    fn candidates(&self, req: &ChatRequest) -> Vec<Candidate>;
 }
 
 /// Maps a presented gateway API key to a client identity.
@@ -131,4 +179,74 @@ pub trait ModelPolicy: Send + Sync {
     /// Whether `client` may use `model`, as named in the request (an alias
     /// or a concrete name, before any routing).
     fn allows(&self, client: &ClientId, model: &str) -> bool;
+}
+
+#[cfg(test)]
+mod candidate_tests {
+    use async_trait::async_trait;
+
+    use super::*;
+    use crate::types::Message;
+
+    struct Dummy;
+    #[async_trait]
+    impl LlmProvider for Dummy {
+        fn name(&self) -> &str {
+            "dummy"
+        }
+        fn supports_model(&self, _: &str) -> bool {
+            true
+        }
+        async fn complete(&self, _: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+            unreachable!("not called")
+        }
+        async fn stream(&self, _: &ChatRequest) -> Result<ChatStream, ProviderError> {
+            unreachable!("not called")
+        }
+    }
+
+    fn request(model: &str) -> ChatRequest {
+        ChatRequest {
+            model: model.into(),
+            messages: vec![Message {
+                role: crate::types::Role::User,
+                content: "hi".into(),
+            }],
+            temperature: None,
+            max_tokens: None,
+            stream: false,
+            extra: Default::default(),
+        }
+    }
+
+    #[test]
+    fn a_plain_candidate_sends_the_requested_model_without_copying() {
+        let c = Candidate::new(Arc::new(Dummy));
+        let req = request("fast");
+        assert_eq!(c.upstream_model(&req.model), "fast");
+        assert!(matches!(c.request_for(&req), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn an_override_replaces_only_the_model() {
+        let c = Candidate::with_model(Arc::new(Dummy), "gpt-4o-mini");
+        let mut req = request("fast");
+        req.temperature = Some(0.0);
+        assert_eq!(c.upstream_model(&req.model), "gpt-4o-mini");
+        let sent = c.request_for(&req);
+        assert!(matches!(sent, Cow::Owned(_)));
+        assert_eq!(sent.model, "gpt-4o-mini");
+        assert_eq!(sent.messages, req.messages);
+        assert_eq!(sent.temperature, Some(0.0));
+        assert_eq!(req.model, "fast", "the original request is untouched");
+    }
+
+    #[test]
+    fn an_override_equal_to_the_request_needs_no_copy() {
+        let c = Candidate::with_model(Arc::new(Dummy), "gpt-4o");
+        assert!(matches!(
+            c.request_for(&request("gpt-4o")),
+            Cow::Borrowed(_)
+        ));
+    }
 }

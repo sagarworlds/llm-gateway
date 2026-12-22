@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use gateway_core::glob::glob_match;
-use gateway_core::{ChatRequest, LlmProvider, RoutingPolicy};
+use gateway_core::{Candidate, ChatRequest, LlmProvider, RoutingPolicy};
 
 /// Offers every provider that supports the requested model, in the order the
 /// providers were configured, so the first is preferred and the rest are
@@ -20,20 +20,23 @@ impl FirstMatchRouting {
 }
 
 impl RoutingPolicy for FirstMatchRouting {
-    fn candidates(&self, req: &ChatRequest) -> Vec<Arc<dyn LlmProvider>> {
+    fn candidates(&self, req: &ChatRequest) -> Vec<Candidate> {
         self.providers
             .iter()
             .filter(|p| p.supports_model(&req.model))
             .cloned()
+            .map(Candidate::new)
             .collect()
     }
 }
 
-/// One `[routing]` rule: models matching `model_pattern` use `providers`, in
-/// order (first = primary, the rest = fallbacks).
+/// One `[routing]` rule: models matching `model_pattern` use `targets`, in
+/// order (first = primary, the rest = fallbacks). A target may rename the
+/// model, which is how an alias like `fast` maps to a real model name, and how
+/// a fallback provider is asked for a model it actually serves.
 pub struct RoutingRule {
     pub model_pattern: String,
-    pub providers: Vec<Arc<dyn LlmProvider>>,
+    pub targets: Vec<Candidate>,
 }
 
 /// Routes by ordered glob rules; models no rule matches go to `default`.
@@ -56,13 +59,13 @@ impl RuleRouting {
 }
 
 impl RoutingPolicy for RuleRouting {
-    fn candidates(&self, req: &ChatRequest) -> Vec<Arc<dyn LlmProvider>> {
+    fn candidates(&self, req: &ChatRequest) -> Vec<Candidate> {
         match self
             .rules
             .iter()
             .find(|rule| glob_match(&rule.model_pattern, &req.model))
         {
-            Some(rule) => rule.providers.clone(),
+            Some(rule) => rule.targets.clone(),
             None => self.default.candidates(req),
         }
     }
@@ -112,8 +115,11 @@ mod tests {
         }
     }
 
-    fn names(candidates: Vec<Arc<dyn LlmProvider>>) -> Vec<String> {
-        candidates.iter().map(|p| p.name().to_owned()).collect()
+    fn names(candidates: Vec<Candidate>) -> Vec<String> {
+        candidates
+            .iter()
+            .map(|c| c.provider.name().to_owned())
+            .collect()
     }
 
     fn router() -> RuleRouting {
@@ -126,11 +132,21 @@ mod tests {
             vec![
                 RoutingRule {
                     model_pattern: "gpt-4o*".into(),
-                    providers: vec![openai.clone(), ollama.clone()],
+                    targets: vec![
+                        Candidate::new(openai.clone()),
+                        Candidate::new(ollama.clone()),
+                    ],
                 },
                 RoutingRule {
                     model_pattern: "gpt-*".into(),
-                    providers: vec![anthropic.clone()],
+                    targets: vec![Candidate::new(anthropic.clone())],
+                },
+                RoutingRule {
+                    model_pattern: "fast".into(),
+                    targets: vec![
+                        Candidate::with_model(openai.clone(), "gpt-4o-mini"),
+                        Candidate::with_model(ollama.clone(), "llama3.1"),
+                    ],
                 },
             ],
             Arc::new(default),
@@ -153,7 +169,31 @@ mod tests {
     fn rules_are_trusted_even_if_the_provider_does_not_list_the_model() {
         // `ollama` does not claim gpt-4o, but the rule names it as a fallback.
         let candidates = router().candidates(&request("gpt-4o"));
-        assert!(candidates.iter().any(|p| p.name() == "ollama"));
+        assert!(candidates.iter().any(|c| c.provider.name() == "ollama"));
+    }
+
+    #[test]
+    fn an_alias_maps_to_a_different_model_name_per_provider() {
+        let candidates = router().candidates(&request("fast"));
+        let pairs: Vec<(String, String)> = candidates
+            .iter()
+            .map(|c| {
+                (
+                    c.provider.name().to_owned(),
+                    c.upstream_model("fast").to_owned(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                ("openai".to_owned(), "gpt-4o-mini".to_owned()),
+                ("ollama".to_owned(), "llama3.1".to_owned()),
+            ]
+        );
+        // Plain rules keep the requested name.
+        let plain = router().candidates(&request("gpt-4o"));
+        assert!(plain.iter().all(|c| c.upstream_model("gpt-4o") == "gpt-4o"));
     }
 
     #[test]

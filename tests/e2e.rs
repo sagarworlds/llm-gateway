@@ -2935,3 +2935,179 @@ async fn an_empty_allowlist_stops_startup_with_a_clear_message() {
         assert!(stderr.contains("allowed_models"), "stderr was: {stderr}");
     }
 }
+
+// ---- Compatibility: aliases and per-provider model names ------------------------
+
+const ALIAS_RULES: &str = "\n[routing]\nrules = [{ model = \"fast\", providers = \
+    [{ provider = \"secondary\", model = \"gpt-4o-mini\" }] }]\n";
+
+#[tokio::test]
+async fn an_alias_is_sent_upstream_under_its_real_model_name() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_with_providers(
+        &[openai_provider("secondary", &upstream, "\"gpt-*\"")],
+        ALIAS_RULES,
+    )
+    .await;
+
+    // "fast" matches no provider's `models` list; only the rule makes it work.
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body_for("fast")).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(provider_header(&resp).as_deref(), Some("secondary"));
+    assert_eq!(received_json(&upstream, 0).await["model"], "gpt-4o-mini");
+}
+
+#[tokio::test]
+async fn usage_and_cache_hits_are_recorded_under_the_real_model_name() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_with_providers_and_usage(
+        &[openai_provider("secondary", &upstream, "\"gpt-*\"")],
+        &format!("{ALIAS_RULES}{CACHE_CONFIG}"),
+    )
+    .await;
+
+    // One provider call and one cache hit, both asked for as "fast".
+    for _ in 0..2 {
+        let mut body = chat_body_for("fast");
+        body["temperature"] = json!(0);
+        assert_eq!(gw.chat(Some(GATEWAY_KEY), body).await.status(), 200);
+    }
+    assert_eq!(upstream_calls(&upstream).await, 1);
+
+    let rows = totals(&gw, "").await;
+    assert_eq!(rows.len(), 1, "hit and miss share one row group: {rows:?}");
+    // The alias never appears; the priced model does ("secondary/gpt-*").
+    assert_eq!(rows[0]["model"], "gpt-4o-mini");
+    assert_eq!(rows[0]["requests"], 2);
+    assert_eq!(rows[0]["cache_hits"], 1);
+    let cost = rows[0]["cost_usd"].as_f64().unwrap();
+    assert!(
+        (cost - 23e-6).abs() < 1e-12,
+        "priced as gpt-4o-mini, got {cost}"
+    );
+}
+
+#[tokio::test]
+async fn a_fallback_provider_is_asked_for_a_model_it_actually_serves() {
+    let primary = MockServer::start().await;
+    let ollama = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    Mock::given(method("POST"))
+        .and(path("/api/chat"))
+        .respond_with(json_response(OLLAMA_CHAT))
+        .mount(&ollama)
+        .await;
+    let gw = start_with_providers(
+        &[
+            openai_provider("primary", &primary, "\"gpt-*\""),
+            ollama_provider("ollama", &ollama, "\"llama*\""),
+        ],
+        "\n[routing]\nrules = [{ model = \"gpt-*\", providers = \
+         [\"primary\", { provider = \"ollama\", model = \"llama3.1\" }] }]\n",
+    )
+    .await;
+
+    let resp = gw
+        .chat(Some(GATEWAY_KEY), chat_body_for("gpt-4o-mini"))
+        .await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(provider_header(&resp).as_deref(), Some("ollama"));
+    // The primary saw the client's name; Ollama saw its own.
+    assert_eq!(received_json(&primary, 0).await["model"], "gpt-4o-mini");
+    assert_eq!(received_json(&ollama, 0).await["model"], "llama3.1");
+}
+
+#[tokio::test]
+async fn a_cheaper_model_on_the_same_provider_can_be_the_fallback() {
+    let upstream = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(json!({ "model": "gpt-4o" })))
+        .respond_with(
+            ResponseTemplate::new(503)
+                .set_body_raw(ERROR_503.as_bytes().to_vec(), "application/json"),
+        )
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(body_partial_json(json!({ "model": "gpt-4o-mini" })))
+        .respond_with(json_response(COMPLETION))
+        .mount(&upstream)
+        .await;
+    let gw = start_with_providers(
+        &[openai_provider("secondary", &upstream, "\"gpt-*\"")],
+        "\n[routing]\nrules = [{ model = \"smart\", providers = [\
+         { provider = \"secondary\", model = \"gpt-4o\" }, \
+         { provider = \"secondary\", model = \"gpt-4o-mini\" }] }]\n",
+    )
+    .await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body_for("smart")).await;
+
+    assert_eq!(resp.status(), 200);
+    let tried: Vec<Value> = {
+        let mut seen = Vec::new();
+        for i in 0..upstream_calls(&upstream).await {
+            seen.push(received_json(&upstream, i).await["model"].clone());
+        }
+        seen
+    };
+    assert_eq!(tried, [json!("gpt-4o"), json!("gpt-4o-mini")]);
+}
+
+#[tokio::test]
+async fn aliases_work_with_allowlists_without_exposing_the_real_model() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    // The base provider is named "openai" in this harness.
+    let gw = start_gateway_full(
+        &upstream,
+        "allowed_models = [\"fast\"]",
+        "\n[routing]\nrules = [{ model = \"fast\", providers = \
+         [{ provider = \"openai\", model = \"gpt-4o-mini\" }] }]\n",
+        vec![],
+    )
+    .await;
+
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body_for("fast"))
+            .await
+            .status(),
+        200
+    );
+    // The client is allowed the alias, not the model behind it.
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body_for("gpt-4o-mini"))
+            .await
+            .status(),
+        403
+    );
+}
+
+#[tokio::test]
+async fn a_routing_target_naming_an_unknown_provider_stops_startup() {
+    let config = write_config(
+        "127.0.0.1:0",
+        "http://127.0.0.1:1",
+        "",
+        "\n[routing]\nrules = [{ model = \"fast\", providers = \
+         [{ provider = \"nope\", model = \"m\" }] }]\n",
+    );
+    let output = gateway_command(&config)
+        .output()
+        .await
+        .expect("run gateway binary");
+    let _ = std::fs::remove_file(&config);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("unknown provider `nope`"),
+        "stderr was: {stderr}"
+    );
+}

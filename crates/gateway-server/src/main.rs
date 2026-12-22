@@ -7,7 +7,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gateway_core::{
-    ClientId, Gateway, LlmProvider, ResponseCaching, RoutingPolicy, UsageMeter, UsageReader,
+    Candidate, ClientId, Gateway, LlmProvider, ResponseCaching, RoutingPolicy, UsageMeter,
+    UsageReader,
 };
 use gateway_policies::{
     ClientLimit, ClientModelAllowlist, ConfigPricingTable, CustomPattern, FirstMatchRouting,
@@ -229,22 +230,29 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
             .routing_rules
             .iter()
             .map(|rule| {
-                let chain = rule
-                    .providers
-                    .iter()
-                    .map(|name| {
-                        // Config validation guarantees every name exists.
-                        by_name.get(name.as_str()).cloned().ok_or_else(|| {
-                            format!(
-                                "routing rule `{}` names unknown provider `{name}`",
-                                rule.model
-                            )
+                let chain =
+                    rule.targets
+                        .iter()
+                        .map(|target| {
+                            // Config validation guarantees every name exists.
+                            let provider = by_name
+                                .get(target.provider.as_str())
+                                .cloned()
+                                .ok_or_else(|| {
+                                    format!(
+                                        "routing rule `{}` names unknown provider `{}`",
+                                        rule.model, target.provider
+                                    )
+                                })?;
+                            Ok(match &target.model {
+                                Some(model) => Candidate::with_model(provider, model.clone()),
+                                None => Candidate::new(provider),
+                            })
                         })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                        .collect::<Result<Vec<_>, String>>()?;
                 Ok(RoutingRule {
                     model_pattern: rule.model.clone(),
-                    providers: chain,
+                    targets: chain,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
