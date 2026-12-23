@@ -13,7 +13,7 @@ pub mod routing;
 pub mod usage_sqlite;
 
 pub use auth::StaticKeyAuthenticator;
-pub use cache::{MokaResponseCache, MAX_TTL};
+pub use cache::{CacheCapacity, MokaResponseCache, MAX_TTL};
 pub use cache_key::Sha256KeyStrategy;
 pub use model_access::ClientModelAllowlist;
 pub use pricing::{ConfigPricingTable, PriceEntry};

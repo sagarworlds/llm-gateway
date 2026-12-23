@@ -11,16 +11,16 @@ use gateway_core::{
     UsageReader,
 };
 use gateway_policies::{
-    ClientLimit, ClientModelAllowlist, ConfigPricingTable, ConsecutiveFailureBreaker,
-    CustomPattern, ExponentialBackoff, FirstMatchRouting, GovernorRateLimiter, MokaResponseCache,
-    PriceEntry, RegexRedactor, RoutingRule, RuleRouting, Sha256KeyStrategy, SqliteUsageStore,
-    StaticKeyAuthenticator,
+    CacheCapacity, ClientLimit, ClientModelAllowlist, ConfigPricingTable,
+    ConsecutiveFailureBreaker, CustomPattern, ExponentialBackoff, FirstMatchRouting,
+    GovernorRateLimiter, MokaResponseCache, PriceEntry, RegexRedactor, RoutingRule, RuleRouting,
+    Sha256KeyStrategy, SqliteUsageStore, StaticKeyAuthenticator,
 };
 use gateway_providers::{
     AnthropicProvider, AnthropicSettings, OllamaProvider, OllamaSettings, OpenAiProvider,
     OpenAiSettings,
 };
-use gateway_server::config::{self, LogFormat, ProviderKind, ResolvedConfig};
+use gateway_server::config::{self, LogFormat, ProviderKind, ResolvedCapacity, ResolvedConfig};
 use gateway_server::{AdminState, HttpSettings, ModelCatalog};
 use tracing_subscriber::EnvFilter;
 
@@ -332,7 +332,13 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
 
     if let Some(cache) = &config.cache {
         gateway = gateway.with_caching(ResponseCaching::new(
-            Arc::new(MokaResponseCache::new(cache.max_entries, cache.ttl)),
+            Arc::new(MokaResponseCache::new(
+                match cache.capacity {
+                    ResolvedCapacity::Entries(n) => CacheCapacity::Entries(n),
+                    ResolvedCapacity::Bytes(n) => CacheCapacity::Bytes(n),
+                },
+                cache.ttl,
+            )),
             Arc::new(Sha256KeyStrategy::new(cache.only_deterministic)),
         ));
     }

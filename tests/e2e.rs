@@ -3648,3 +3648,42 @@ async fn failed_fetches_are_not_cached_and_do_not_strand_waiting_requests() {
         "{statuses:?}"
     );
 }
+
+// ---- Reliability: byte-bounded cache --------------------------------------------------
+
+#[tokio::test]
+async fn a_cache_bounded_by_bytes_serves_hits() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_gateway_with(
+        &upstream,
+        "[cache]\nmax_bytes = 1048576\nttl_secs = 60\n",
+        vec![],
+    )
+    .await;
+
+    let first = gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+    assert_eq!(cache_header(&first).as_deref(), Some("miss"));
+    let second = gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+    assert_eq!(cache_header(&second).as_deref(), Some("hit"));
+    assert_eq!(upstream_calls(&upstream).await, 1);
+}
+
+#[tokio::test]
+async fn setting_both_cache_bounds_stops_startup_with_a_clear_message() {
+    let config = write_config(
+        "127.0.0.1:0",
+        "http://127.0.0.1:1",
+        "",
+        "\n[cache]\nmax_entries = 100\nmax_bytes = 1000\n",
+    );
+    let output = gateway_command(&config)
+        .output()
+        .await
+        .expect("run gateway binary");
+    let _ = std::fs::remove_file(&config);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not both"), "stderr was: {stderr}");
+}

@@ -211,8 +211,11 @@ fn default_redaction_patterns() -> Vec<String> {
 pub struct CacheConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_max_entries")]
-    pub max_entries: u64,
+    /// Bound the cache by number of responses (default 10 000). Set either
+    /// this or `max_bytes`, not both.
+    pub max_entries: Option<u64>,
+    /// Bound the cache by approximate memory use instead.
+    pub max_bytes: Option<u64>,
     #[serde(default = "default_ttl_secs")]
     pub ttl_secs: u64,
     /// Cache only when `temperature == 0` or the client sends
@@ -225,9 +228,8 @@ fn default_true() -> bool {
     true
 }
 
-fn default_max_entries() -> u64 {
-    10_000
-}
+/// Cache size when neither `max_entries` nor `max_bytes` is given.
+const DEFAULT_MAX_ENTRIES: u64 = 10_000;
 
 fn default_ttl_secs() -> u64 {
     3600
@@ -422,10 +424,19 @@ pub struct ResolvedRedaction {
     pub custom: Vec<ResolvedCustomPattern>,
 }
 
+/// What bounds the response cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedCapacity {
+    /// Number of cached responses.
+    Entries(u64),
+    /// Approximate bytes of cached responses.
+    Bytes(u64),
+}
+
 /// Validated cache settings.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResolvedCache {
-    pub max_entries: u64,
+    pub capacity: ResolvedCapacity,
     pub ttl: Duration,
     pub only_deterministic: bool,
 }
@@ -614,7 +625,10 @@ impl Config {
                         .collect(),
                 }),
             cache: self.cache.filter(|c| c.enabled).map(|c| ResolvedCache {
-                max_entries: c.max_entries,
+                capacity: match c.max_bytes {
+                    Some(bytes) => ResolvedCapacity::Bytes(bytes),
+                    None => ResolvedCapacity::Entries(c.max_entries.unwrap_or(DEFAULT_MAX_ENTRIES)),
+                },
                 ttl: Duration::from_secs(c.ttl_secs),
                 only_deterministic: c.only_deterministic,
             }),
@@ -793,8 +807,14 @@ impl Config {
             }
         }
         if let Some(cache) = &self.cache {
-            if cache.max_entries == 0 {
+            if cache.max_entries.is_some() && cache.max_bytes.is_some() {
+                return invalid("set either cache.max_entries or cache.max_bytes, not both".into());
+            }
+            if cache.max_entries == Some(0) {
                 return invalid("cache.max_entries must be > 0".into());
+            }
+            if cache.max_bytes == Some(0) {
+                return invalid("cache.max_bytes must be > 0".into());
             }
             if cache.ttl_secs == 0 {
                 return invalid("cache.ttl_secs must be > 0".into());
@@ -1070,7 +1090,7 @@ mod tests {
         assert_eq!(
             defaults.cache,
             Some(ResolvedCache {
-                max_entries: 10_000,
+                capacity: ResolvedCapacity::Entries(10_000),
                 ttl: Duration::from_secs(3600),
                 only_deterministic: true,
             })
@@ -1082,11 +1102,26 @@ mod tests {
         assert_eq!(
             custom.cache,
             Some(ResolvedCache {
-                max_entries: 5,
+                capacity: ResolvedCapacity::Entries(5),
                 ttl: Duration::from_secs(9),
                 only_deterministic: false,
             })
         );
+    }
+
+    #[test]
+    fn the_cache_can_be_bounded_by_bytes_but_not_both_ways() {
+        let by_bytes = parse_str(&format!("{VALID}\n[cache]\nmax_bytes = 1048576\n")).unwrap();
+        assert_eq!(
+            by_bytes.cache.unwrap().capacity,
+            ResolvedCapacity::Bytes(1_048_576)
+        );
+
+        let both = format!("{VALID}\n[cache]\nmax_entries = 10\nmax_bytes = 1000\n");
+        match parse_str(&both) {
+            Err(ConfigError::Invalid(msg)) => assert!(msg.contains("not both"), "{msg}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1098,7 +1133,7 @@ mod tests {
 
     #[test]
     fn rejects_zero_cache_limits() {
-        for bad in ["max_entries = 0", "ttl_secs = 0"] {
+        for bad in ["max_entries = 0", "max_bytes = 0", "ttl_secs = 0"] {
             let text = format!("{VALID}\n[cache]\n{bad}\n");
             assert!(
                 matches!(parse_str(&text), Err(ConfigError::Invalid(_))),
