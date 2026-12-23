@@ -214,6 +214,7 @@ mod tests {
     fn provider_rejections_are_passed_through_by_status() {
         let rejected = |status: Option<u16>| {
             error_parts(&GatewayError::ProviderRejected(ProviderError {
+                retry_after: None,
                 provider: "openai".into(),
                 status,
                 message: "temperature too high".into(),
@@ -257,6 +258,7 @@ mod tests {
     #[test]
     fn upstream_message_lists_provider_failures() {
         let err = GatewayError::AllProvidersFailed(vec![ProviderError {
+            retry_after: None,
             provider: "openai".into(),
             status: Some(503),
             message: "overloaded".into(),

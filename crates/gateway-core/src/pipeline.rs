@@ -1081,6 +1081,7 @@ mod tests {
         }
         fn error(&self, retryable: bool) -> ProviderError {
             ProviderError {
+                retry_after: None,
                 provider: self.name.into(),
                 status: Some(if retryable { 503 } else { 400 }),
                 message: format!("{} failed", self.name),
@@ -1283,6 +1284,7 @@ mod tests {
             self.seen.lock().unwrap().push(req.model.clone());
             if self.fail {
                 return Err(ProviderError {
+                    retry_after: None,
                     provider: self.name.into(),
                     status: Some(503),
                     message: "down".into(),
@@ -1303,6 +1305,7 @@ mod tests {
             self.seen.lock().unwrap().push(req.model.clone());
             if self.fail {
                 return Err(ProviderError {
+                    retry_after: None,
                     provider: self.name.into(),
                     status: Some(503),
                     message: "down".into(),
