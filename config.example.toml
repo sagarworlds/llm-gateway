@@ -73,6 +73,14 @@ sqlite_path = "gateway.db"
 # Delete usage older than this many days (checked hourly). Omit to keep it all.
 # retention_days = 90
 
+# --- Metrics ------------------------------------------------------------------
+# Omit [metrics] to have no /metrics endpoint. The endpoint shows every client's
+# traffic and spend, so set a key (different from every client key) unless the
+# gateway is only reachable from a trusted network. Prometheus sends it as a
+# bearer token. GET /ready (readiness) and GET /health (liveness) always exist.
+# [metrics]
+# api_key_env = "GW_METRICS_KEY"
+
 # Key for GET /admin/usage. Must differ from every client key, because the
 # report covers all clients.
 [admin]

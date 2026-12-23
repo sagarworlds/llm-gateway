@@ -24,6 +24,7 @@ Written in Rust. One static binary, one TOML config file, three providers
   - [Response cache](#response-cache)
   - [Rate limiting](#rate-limiting)
   - [Usage metering](#usage-metering)
+  - [Observability](#observability)
 - [API reference](#api-reference)
 - [Operations](#operations)
 - [Security notes](#security-notes)
@@ -78,12 +79,15 @@ translates to and from each provider's native API, streaming included.
   and an `X-Gateway-Cache: hit|miss` header.
 - Usage metering (tokens, cost, latency) in SQLite, priced from config, with a
   `GET /admin/usage` report.
+- Observability: a Prometheus `GET /metrics` endpoint (requests, latency,
+  cache outcomes, provider calls, circuit state, tokens and cost) and a
+  `GET /ready` readiness probe that also turns unready as shutdown begins.
 - OpenAI-shaped error responses.
 - One choice per request: `n` other than `1` is rejected with
   `400 invalid_request_error` for every provider, streamed or not.
 - Operations: JSON logs with a request id on every line, `X-Request-Id`
   header, graceful shutdown, request and stream timeouts, request body size
-  limit, `GET /health`, and a multi-stage distroless Docker image.
+  limit, `GET /health` and `GET /ready`, and a multi-stage distroless Docker image.
 
 ## Proposed
 
@@ -92,6 +96,9 @@ translates to and from each provider's native API, streaming included.
   only plain text messages are translated).
 - Redis-backed cache and rate limiter for multi-instance deployments.
 - Per-client budgets with a hard cut-off.
+- OpenTelemetry tracing (a span per provider call, W3C `traceparent`
+  propagation). Not built yet: it adds a large dependency tree, so it is
+  proposed separately.
 
 ## Quick start
 
@@ -167,6 +174,7 @@ commented starting point is in [`config.example.toml`](config.example.toml).
 | `[resilience]` | Retries and the provider circuit breaker | no (off when absent) |
 | `[cache]` | Response cache | no (off when absent) |
 | `[redaction]` | PII redaction | no (off when absent) |
+| `[metrics]` | Prometheus `/metrics` endpoint | no (off when absent) |
 | `[usage]` | SQLite usage metering | no (off when absent) |
 | `[admin]` | Key for `GET /admin/usage`; needs `[usage]` | no |
 | `[pricing]` | USD per 1M tokens, by `provider/model` glob | no |
@@ -206,7 +214,8 @@ commented starting point is in [`config.example.toml`](config.example.toml).
 both), `ttl_secs` (`3600`, at most 10 years = `315360000`), `only_deterministic`
 (`true`). `[redaction]`: `enabled` (`true`), `patterns` (all built-ins),
 `custom`. `[usage]`: `sqlite_path`, `write_buffer` (`10000`), `retention_days`.
-`[admin]`: `api_key_env`. `[resilience]`: `retries` (`1`), `retry_backoff_ms`
+`[admin]`: `api_key_env`. `[metrics]`: `enabled` (`true`), `api_key_env`.
+`[resilience]`: `retries` (`1`), `retry_backoff_ms`
 (`200`), `max_retry_wait_secs` (`5`), `breaker_failure_threshold` (`5`),
 `breaker_cooldown_secs` (`30`). Details are in the feature sections below.
 
@@ -511,6 +520,91 @@ curl -H "Authorization: Bearer $GW_ADMIN_KEY" \
 RFC 3339 or `YYYY-MM-DD` (UTC). The response lists totals per
 client, provider and model.
 
+### Observability
+
+Two endpoints for the systems that run the gateway. Neither exposes prompts or
+responses.
+
+**Readiness: `GET /ready`.** `/health` only says the process is alive.
+`/ready` says it can take traffic: it answers `200` with
+`{"status":"ready","checks":{"usage_database":"ok"}}` and `503` when a check
+fails or shutdown has begun (`"status":"not_ready"` or `"shutting_down"`, with
+the reason beside the failing check). It needs no key. Today the only check is
+the usage database (only when `[usage]` is set): the gateway runs a write that
+changes nothing, which fails when the database is read-only or its write lock
+is held elsewhere (a full disk is not detected); a check that takes longer than
+2 seconds counts as failed. Point your load
+balancer or Kubernetes `readinessProbe` here and `livenessProbe` at `/health`.
+Readiness turns to `shutting_down` the moment the shutdown signal arrives, so
+probes on kept-alive connections steer traffic away while in-flight requests
+finish.
+
+**Metrics: `GET /metrics`.** Enable it with a `[metrics]` section:
+
+```toml
+[metrics]
+api_key_env = "GW_METRICS_KEY"   # Prometheus must send this as a bearer token
+```
+
+Without `api_key_env` the endpoint is open (and the gateway warns at startup),
+because it shows every client's traffic and spend: protect it by network
+instead. A client's own gateway key is not accepted. `enabled = false` turns
+the section off without removing it.
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: llm-gateway
+    authorization: { credentials_file: /etc/prometheus/gateway-metrics-key }
+    static_configs: [{ targets: ["gateway:8080"] }]
+```
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `gateway_http_requests_total` | `route`, `method`, `status` | Requests by route template and status code. |
+| `gateway_http_request_duration_seconds` | `route` | Time until the response starts (for a stream, the first byte). |
+| `gateway_http_requests_in_flight` | | Requests being handled, until their response starts. |
+| `gateway_auth_failures_total` | | Requests with a missing or unknown key. |
+| `gateway_rate_limited_total` | `client` | Requests refused by the rate limiter. |
+| `gateway_cache_requests_total` | `client`, `result` | `hit`, `coalesced` (shared an identical in-flight fetch), `miss`, or `bypass` (streaming, opted out or not cacheable). Absent when the cache is off. |
+| `gateway_provider_attempts_total` | `provider`, `outcome` | Provider calls: `success`, `transient` (timeout, connection error, `429`, `5xx`) or `rejected` (other `4xx`). A retry is another attempt. |
+| `gateway_provider_attempt_duration_seconds` | `provider` | Duration of provider calls (for a stream, until the first chunk). |
+| `gateway_provider_retries_total` | `provider` | Calls repeated after a transient failure. |
+| `gateway_provider_skipped_total` | `provider` | Times a provider was passed over because its circuit was open. |
+| `gateway_provider_circuit_open` | `provider` | `1` while the circuit is open or on trial. Only with the breaker enabled. |
+| `gateway_tokens_total` | `client`, `provider`, `direction` | Tokens used (`prompt` or `completion`); cache hits count the tokens they served. Needs `[usage]`. |
+| `gateway_cost_usd_total` | `client`, `provider` | Cost as priced by `[pricing]`; cache hits cost `0`. Needs `[usage]`. |
+| `gateway_usage_records_dropped_total` | | Usage records lost because the write queue was full. Needs `[usage]`. |
+| `gateway_uptime_seconds`, `gateway_build_info` | `version` | Uptime and the running version. |
+
+Useful queries:
+
+```promql
+# Error ratio of chat requests (5xx)
+sum(rate(gateway_http_requests_total{route="/v1/chat/completions",status=~"5.."}[5m]))
+  / sum(rate(gateway_http_requests_total{route="/v1/chat/completions"}[5m]))
+
+# p95 time to first byte
+histogram_quantile(0.95, sum by (le) (rate(gateway_http_request_duration_seconds_bucket{route="/v1/chat/completions"}[5m])))
+
+# Cache hit ratio (coalesced requests count as hits)
+sum(rate(gateway_cache_requests_total{result=~"hit|coalesced"}[1h]))
+  / sum(rate(gateway_cache_requests_total{result!="bypass"}[1h]))
+
+# Spend per client over a day
+sum by (client) (increase(gateway_cost_usd_total[1d]))
+
+# A provider whose circuit is open
+gateway_provider_circuit_open == 1
+```
+
+Labels use only values you configure (client ids, provider names), route
+templates and status codes. The model a client asks for is deliberately not a
+label, and unknown URLs share one `unmatched` route, so callers cannot grow the
+number of series. Counters reset when the process restarts, as Prometheus
+expects. The numbers come from the live process, so unlike the SQLite usage
+report they are not affected by retention and cover only the time since start.
+
 ## API reference
 
 ### Endpoints
@@ -518,6 +612,8 @@ client, provider and model.
 | Endpoint | Auth | Description |
 |---|---|---|
 | `GET /health` | none | Liveness probe. Returns `{"status":"ok"}`. |
+| `GET /ready` | none | Readiness probe: `200` when the gateway can take traffic, `503` otherwise; see [Observability](#observability). |
+| `GET /metrics` | metrics key, if set | Prometheus metrics. Exists only when `[metrics]` is configured. |
 | `POST /v1/chat/completions` | gateway key | OpenAI chat completions, streaming or not. |
 | `GET /v1/models` | gateway key | Models the caller may use; see [Model aliases and access](#model-aliases-and-access). |
 | `GET /admin/usage` | admin key | Usage totals. Exists only when `[usage]` and `[admin]` are configured. |
@@ -569,7 +665,8 @@ carries it, together with the client once known, in the `span` object:
 ```
 
 `latency_ms` is the time until the response starts; a stream keeps flowing
-after that. `/health` is logged only at `debug`, so probes do not fill the log.
+after that. `/health`, `/ready` and `/metrics` are logged only at `debug`, so
+probes and scrapes do not fill the log.
 
 ### Limits and timeouts
 
@@ -607,8 +704,9 @@ shell, non-root user. In the config, listen on `0.0.0.0:8080` and keep the
 SQLite database on the volume (`sqlite_path = "/data/gateway.db"`; the working
 directory is `/data`, so a relative path lands there too).
 
-Distroless has no shell or `curl`, so use your orchestrator's HTTP probe on
-`GET /health` rather than a Docker `HEALTHCHECK`. `config.example.toml` is
+Distroless has no shell or `curl`, so use your orchestrator's HTTP probes
+(`GET /health` for liveness, `GET /ready` for readiness) rather than a Docker
+`HEALTHCHECK`. `config.example.toml` is
 included in the image at `/etc/gateway/config.example.toml`.
 
 ## Security notes
@@ -618,6 +716,10 @@ included in the image at `/etc/gateway/config.example.toml`.
   `.env` files or `gateway.db`.
 - **The admin key is separate.** `GET /admin/usage` covers every client, so it
   has its own key, and startup fails if it equals any client key.
+- **Metrics reveal usage.** `/metrics` shows each client's traffic, tokens and
+  spend. Set `[metrics] api_key_env` (it must differ from every client key) or
+  keep the endpoint on a private network; without a key the gateway warns at
+  startup. Labels never include prompts, keys or the requested model name.
 - **Authentication comes first.** Unauthenticated requests are rejected before
   the body is read or any other work is done.
 - **Logs.** The gateway does not log prompts or responses. Provider error
