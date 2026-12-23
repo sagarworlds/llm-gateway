@@ -3553,3 +3553,98 @@ async fn invalid_resilience_settings_stop_startup() {
         "stderr was: {stderr}"
     );
 }
+
+// ---- Reliability: single-flight caching ---------------------------------------------
+
+#[tokio::test]
+async fn a_burst_of_identical_requests_costs_one_provider_call() {
+    let upstream = MockServer::start().await;
+    // Slow enough that all eight requests are in flight at once.
+    mock_upstream_chat(
+        &upstream,
+        json_response(COMPLETION).set_delay(Duration::from_millis(600)),
+    )
+    .await;
+    let gw = cached_gateway(&upstream).await;
+
+    let responses = futures::future::join_all(
+        (0..8).map(|_| gw.chat(Some(GATEWAY_KEY), deterministic_body(false))),
+    )
+    .await;
+
+    assert_eq!(
+        upstream_calls(&upstream).await,
+        1,
+        "one fetch for eight requests"
+    );
+    let mut hits = 0;
+    for resp in responses {
+        assert_eq!(resp.status(), 200);
+        if cache_header(&resp).as_deref() == Some("hit") {
+            hits += 1;
+        }
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "Hello! How can I help?"
+        );
+    }
+    assert_eq!(
+        hits, 7,
+        "everyone but the leader was served from its result"
+    );
+}
+
+#[tokio::test]
+async fn coalesced_requests_are_metered_as_cache_hits_with_their_own_pii_restored() {
+    let upstream = MockServer::start().await;
+    mock_metered_upstream(&upstream).await;
+    let gw = start_metered_gateway_with(&upstream, CACHE_CONFIG).await;
+
+    let responses = futures::future::join_all(
+        (0..4).map(|_| gw.chat(Some(GATEWAY_KEY), deterministic_body(false))),
+    )
+    .await;
+    for resp in responses {
+        assert_eq!(resp.status(), 200);
+        resp.text().await.unwrap();
+    }
+
+    let rows = totals(&gw, "").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["requests"], 4);
+    // Whether a request waited or arrived later, only one went to the provider.
+    assert_eq!(rows[0]["cache_hits"], 3);
+    assert_eq!(upstream_calls(&upstream).await, 1);
+}
+
+#[tokio::test]
+async fn failed_fetches_are_not_cached_and_do_not_strand_waiting_requests() {
+    let upstream = MockServer::start().await;
+    mock_sequence(
+        &upstream,
+        status_response(503, ERROR_503).set_delay(Duration::from_millis(300)),
+        1,
+        json_response(COMPLETION),
+    )
+    .await;
+    let gw = cached_gateway(&upstream).await;
+
+    let responses = futures::future::join_all(
+        (0..3).map(|_| gw.chat(Some(GATEWAY_KEY), deterministic_body(false))),
+    )
+    .await;
+
+    let statuses: Vec<u16> = responses.iter().map(|r| r.status().as_u16()).collect();
+    // The leader's 503 is its own; the two released waiters fetched and succeeded.
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 502).count(),
+        1,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 200).count(),
+        2,
+        "{statuses:?}"
+    );
+}

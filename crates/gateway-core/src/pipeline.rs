@@ -215,6 +215,9 @@ impl Gateway {
 
         // Streams are never cached in this version (spec §9).
         let mut store_key = None;
+        // Held while this request is the one fetching a response that others
+        // asked for too; dropping it (any early return below) frees them.
+        let mut flight = None;
         if let (Some(caching), false) = (&self.caching, req.stream) {
             match caching.lookup(ctx, req).await {
                 CacheLookup::Hit(resp) => {
@@ -233,6 +236,7 @@ impl Gateway {
                         cache: Some(CacheStatus::Hit),
                     });
                 }
+                CacheLookup::Lead(lead) => flight = Some(lead),
                 CacheLookup::Miss(key) => store_key = key,
             }
         }
@@ -253,8 +257,12 @@ impl Gateway {
             let resp = self
                 .complete_with_fallback(ctx, req, &candidates, started)
                 .await?;
-            if let (Some(caching), Some(key)) = (&self.caching, store_key) {
-                caching.store(key, &resp).await;
+            if let Some(caching) = &self.caching {
+                match (flight, store_key) {
+                    (Some(flight), _) => caching.complete(flight, &resp).await,
+                    (None, Some(key)) => caching.store(key, &resp).await,
+                    (None, None) => {}
+                }
             }
             let provider = resp.provider.clone();
             (GatewayOutput::Complete(self.restore(resp, &map)), provider)
@@ -1694,5 +1702,108 @@ mod tests {
         let gw = chain(vec![strict]).with_provider_health(health.clone());
         assert!(call(&gw, false).await.is_err());
         assert_eq!(*health.events.lock().unwrap(), ["ok:strict"]);
+    }
+
+    // ---- single-flight caching ----
+
+    /// Waits before delegating, so concurrent requests overlap in time.
+    struct Delayed {
+        inner: Arc<dyn LlmProvider>,
+        delay: std::time::Duration,
+    }
+    #[async_trait]
+    impl LlmProvider for Delayed {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn supports_model(&self, model: &str) -> bool {
+            self.inner.supports_model(model)
+        }
+        async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+            tokio::time::sleep(self.delay).await;
+            self.inner.complete(req).await
+        }
+        async fn stream(&self, req: &ChatRequest) -> Result<ChatStream, ProviderError> {
+            self.inner.stream(req).await
+        }
+    }
+
+    fn delayed_cached_gateway(inner: Arc<dyn LlmProvider>) -> Gateway {
+        let slow = Arc::new(Delayed {
+            inner,
+            delay: std::time::Duration::from_millis(60),
+        });
+        gateway(vec![slow]).with_caching(ResponseCaching::new(
+            Arc::new(MapCache::default()),
+            Arc::new(OneKey),
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_burst_of_identical_requests_makes_one_provider_call() {
+        let provider = Arc::new(CountingProvider::default());
+        let gw = delayed_cached_gateway(provider.clone());
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+        let req = request(false);
+
+        let replies = futures::future::join_all((0..6).map(|_| gw.handle(&ctx, &req))).await;
+
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            1,
+            "one fetch for six requests"
+        );
+        let mut misses = 0;
+        for reply in replies {
+            let reply = reply.unwrap();
+            if reply.cache == Some(CacheStatus::Miss) {
+                misses += 1;
+            }
+            let GatewayOutput::Complete(resp) = reply.output else {
+                panic!("expected a complete response");
+            };
+            assert_eq!(resp.content, "answer", "everyone gets the same answer");
+        }
+        assert_eq!(
+            misses, 1,
+            "only the leader is a miss; the rest were served from its result"
+        );
+    }
+
+    #[tokio::test]
+    async fn waiters_are_not_stranded_when_the_leader_fails() {
+        // The first call fails; every later one succeeds.
+        let flaky = Sequenced::new("flaky", vec![Err(true), Ok(())]);
+        let gw = delayed_cached_gateway(flaky.clone());
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+        let req = request(false);
+
+        let replies = futures::future::join_all((0..3).map(|_| gw.handle(&ctx, &req))).await;
+
+        let failed = replies.iter().filter(|r| r.is_err()).count();
+        assert_eq!(failed, 1, "only the leader saw the failure");
+        // The two released waiters fetched for themselves and succeeded.
+        assert_eq!(replies.iter().filter(|r| r.is_ok()).count(), 2);
+        assert_eq!(flaky.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn opted_out_requests_are_not_coalesced() {
+        // `X-Gateway-Cache: off` bypasses the cache stage entirely, so such
+        // requests are never held up behind (or merged into) another fetch.
+        let provider = Arc::new(CountingProvider::default());
+        let gw = delayed_cached_gateway(provider.clone());
+        let mut ctx = gw.authenticate("r", Some("good")).unwrap();
+        let req = request(false);
+        ctx.cache_preference = CachePreference::Off;
+
+        let replies = futures::future::join_all((0..3).map(|_| gw.handle(&ctx, &req))).await;
+
+        assert!(replies.iter().all(|r| r.is_ok()));
+        assert_eq!(
+            provider.calls.load(Ordering::SeqCst),
+            3,
+            "opted out: no coalescing"
+        );
     }
 }
