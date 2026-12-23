@@ -7,19 +7,20 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gateway_core::{
-    ClientId, Gateway, LlmProvider, ResponseCaching, RoutingPolicy, UsageMeter, UsageReader,
+    Candidate, ClientId, Gateway, LlmProvider, ResponseCaching, RoutingPolicy, UsageMeter,
+    UsageReader,
 };
 use gateway_policies::{
-    ClientLimit, ConfigPricingTable, CustomPattern, FirstMatchRouting, GovernorRateLimiter,
-    MokaResponseCache, PriceEntry, RegexRedactor, RoutingRule, RuleRouting, Sha256KeyStrategy,
-    SqliteUsageStore, StaticKeyAuthenticator,
+    ClientLimit, ClientModelAllowlist, ConfigPricingTable, CustomPattern, FirstMatchRouting,
+    GovernorRateLimiter, MokaResponseCache, PriceEntry, RegexRedactor, RoutingRule, RuleRouting,
+    Sha256KeyStrategy, SqliteUsageStore, StaticKeyAuthenticator,
 };
 use gateway_providers::{
     AnthropicProvider, AnthropicSettings, OllamaProvider, OllamaSettings, OpenAiProvider,
     OpenAiSettings,
 };
 use gateway_server::config::{self, LogFormat, ProviderKind, ResolvedConfig};
-use gateway_server::{AdminState, HttpSettings};
+use gateway_server::{AdminState, HttpSettings, ModelCatalog};
 use tracing_subscriber::EnvFilter;
 
 /// Connect timeout for upstream connections; per-call timeouts are per provider.
@@ -50,7 +51,14 @@ async fn run() -> Result<(), String> {
         request_timeout: config.request_timeout,
         stream_idle_timeout: config.stream_idle_timeout,
     };
-    let app = gateway_server::router(Arc::new(gateway), admin, settings);
+    let catalog = ModelCatalog::build(
+        config
+            .providers
+            .iter()
+            .map(|p| (p.name.as_str(), p.models.as_slice())),
+        config.routing_rules.iter().map(|r| r.model.as_str()),
+    );
+    let app = gateway_server::router(Arc::new(gateway), admin, settings, catalog);
 
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
@@ -229,22 +237,29 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
             .routing_rules
             .iter()
             .map(|rule| {
-                let chain = rule
-                    .providers
-                    .iter()
-                    .map(|name| {
-                        // Config validation guarantees every name exists.
-                        by_name.get(name.as_str()).cloned().ok_or_else(|| {
-                            format!(
-                                "routing rule `{}` names unknown provider `{name}`",
-                                rule.model
-                            )
+                let chain =
+                    rule.targets
+                        .iter()
+                        .map(|target| {
+                            // Config validation guarantees every name exists.
+                            let provider = by_name
+                                .get(target.provider.as_str())
+                                .cloned()
+                                .ok_or_else(|| {
+                                    format!(
+                                        "routing rule `{}` names unknown provider `{}`",
+                                        rule.model, target.provider
+                                    )
+                                })?;
+                            Ok(match &target.model {
+                                Some(model) => Candidate::with_model(provider, model.clone()),
+                                None => Candidate::new(provider),
+                            })
                         })
-                    })
-                    .collect::<Result<Vec<_>, _>>()?;
+                        .collect::<Result<Vec<_>, String>>()?;
                 Ok(RoutingRule {
                     model_pattern: rule.model.clone(),
-                    providers: chain,
+                    targets: chain,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -273,6 +288,15 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
         .collect();
     if !limits.is_empty() {
         gateway = gateway.with_rate_limiter(Arc::new(GovernorRateLimiter::new(limits)));
+    }
+
+    let allowlists: Vec<(String, Vec<String>)> = config
+        .clients
+        .iter()
+        .filter_map(|c| Some((c.id.clone(), c.allowed_models.clone()?)))
+        .collect();
+    if !allowlists.is_empty() {
+        gateway = gateway.with_model_policy(Arc::new(ClientModelAllowlist::new(allowlists)));
     }
 
     if let Some(redaction) = &config.redaction {

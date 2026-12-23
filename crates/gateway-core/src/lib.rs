@@ -20,8 +20,8 @@ pub use metering::{StreamCall, UsageMeter};
 pub use pipeline::{Gateway, GatewayOutput, GatewayReply, RequestContext};
 pub use redaction::{RedactionStage, StreamRestorer};
 pub use traits::{
-    Authenticator, CacheKeyStrategy, LlmProvider, PricingTable, RateLimiter, Redactor,
-    ResponseCache, RoutingPolicy, UsageReader, UsageSink,
+    Authenticator, CacheKeyStrategy, Candidate, LlmProvider, ModelPolicy, PricingTable,
+    RateLimiter, Redactor, ResponseCache, RoutingPolicy, UsageReader, UsageSink,
 };
 pub use types::{
     CacheKey, CachePreference, CacheStatus, ChatChunk, ChatRequest, ChatResponse, ChatStream,

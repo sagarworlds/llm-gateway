@@ -19,6 +19,9 @@ pub struct ClientId(pub String);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    /// Also accepts `developer`, the name newer OpenAI clients use for the
+    /// system prompt; it is sent upstream as `system`.
+    #[serde(alias = "developer")]
     System,
     User,
     Assistant,
@@ -28,7 +31,51 @@ pub enum Role {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
+    /// Plain text. Accepts either a string or an array of `text` parts, which
+    /// is what many SDKs send even for text-only messages.
+    #[serde(deserialize_with = "deserialize_content")]
     pub content: String,
+}
+
+/// Separator between the text parts of a multi-part `content` array.
+const PART_SEPARATOR: &str = "\n";
+
+/// Reads message `content` as a string, or joins an array of `text` parts.
+///
+/// Anything else (images, audio, files, `null` as sent next to tool calls) is
+/// refused with a message saying what is supported, because translating it
+/// silently would change what the model sees.
+fn deserialize_content<'de, D>(deserializer: D) -> Result<String, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error;
+
+    match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::String(text) => Ok(text),
+        serde_json::Value::Array(parts) => {
+            let mut texts = Vec::with_capacity(parts.len());
+            for part in &parts {
+                match (part["type"].as_str(), part["text"].as_str()) {
+                    (Some("text"), Some(text)) => texts.push(text),
+                    (Some(other), _) if other != "text" => {
+                        return Err(D::Error::custom(format!(
+                            "unsupported content part type `{other}`: only text content is supported"
+                        )));
+                    }
+                    _ => {
+                        return Err(D::Error::custom(
+                            "each content part must look like {\"type\": \"text\", \"text\": \"...\"}",
+                        ));
+                    }
+                }
+            }
+            Ok(texts.join(PART_SEPARATOR))
+        }
+        _ => Err(D::Error::custom(
+            "`content` must be a string or an array of text parts (tool calls are not supported)",
+        )),
+    }
 }
 
 /// A chat completion request in canonical form.
@@ -259,6 +306,65 @@ pub type ChatStream = Pin<Box<dyn Stream<Item = Result<ChatChunk, ProviderError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn message(json: &str) -> Result<Message, serde_json::Error> {
+        serde_json::from_str(json)
+    }
+
+    #[test]
+    fn developer_is_accepted_as_the_system_role() {
+        let m = message(r#"{"role":"developer","content":"Be brief."}"#).unwrap();
+        assert_eq!(m.role, Role::System);
+        // Upstream sees the canonical name.
+        assert_eq!(serde_json::to_value(&m).unwrap()["role"], "system");
+    }
+
+    #[test]
+    fn content_may_be_a_string_or_text_parts() {
+        let plain = message(r#"{"role":"user","content":"hello"}"#).unwrap();
+        assert_eq!(plain.content, "hello");
+
+        let parts = message(
+            r#"{"role":"user","content":[{"type":"text","text":"one"},{"type":"text","text":"two"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(parts.content, "one\ntwo");
+        // Always goes upstream as a plain string.
+        assert_eq!(serde_json::to_value(&parts).unwrap()["content"], "one\ntwo");
+        assert_eq!(
+            message(r#"{"role":"user","content":[]}"#).unwrap().content,
+            ""
+        );
+    }
+
+    #[test]
+    fn unsupported_content_is_refused_with_a_clear_message() {
+        let image = message(
+            r#"{"role":"user","content":[{"type":"image_url","image_url":{"url":"http://x"}}]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            image.contains("image_url") && image.contains("only text"),
+            "{image}"
+        );
+
+        for (bad, needle) in [
+            (
+                r#"{"role":"assistant","content":null}"#,
+                "string or an array",
+            ),
+            (r#"{"role":"user","content":5}"#, "string or an array"),
+            (
+                r#"{"role":"user","content":[{"type":"text"}]}"#,
+                "each content part",
+            ),
+            (r#"{"role":"user","content":["bare"]}"#, "each content part"),
+        ] {
+            let err = message(bad).unwrap_err().to_string();
+            assert!(err.contains(needle), "{bad}: {err}");
+        }
+    }
 
     #[test]
     fn placeholders_are_numbered_per_label_and_stable_per_value() {
