@@ -93,6 +93,9 @@ fn gateway_command(config: &PathBuf) -> Command {
         .env("GW_TEST_KEY_OTHER", OTHER_KEY)
         .env("GW_TEST_ANTHROPIC_KEY", ANTHROPIC_KEY)
         .env("GW_TEST_METRICS_KEY", METRICS_KEY)
+        .env("GW_TEST_OTLP_HEADERS", "x-test-token=otlp-secret-token")
+        // Export spans almost immediately instead of every 5 seconds.
+        .env("OTEL_BSP_SCHEDULE_DELAY", "100")
         .env("RUST_LOG", "warn")
         .kill_on_drop(true)
         .stdin(Stdio::null());
@@ -2254,9 +2257,20 @@ async fn spawn_captured(
     make_config: impl FnOnce(&str) -> String,
     rust_log: &str,
 ) -> CapturedGateway {
+    spawn_captured_with_env(make_config, rust_log, &[]).await
+}
+
+/// Like [`spawn_captured`], with extra environment variables for the process.
+async fn spawn_captured_with_env(
+    make_config: impl FnOnce(&str) -> String,
+    rust_log: &str,
+    env: &[(&str, &str)],
+) -> CapturedGateway {
     let listen = format!("127.0.0.1:{}", free_port());
     let config_path = write_config_text(&make_config(&listen));
-    let child = gateway_command(&config_path)
+    let mut command = gateway_command(&config_path);
+    command.envs(env.iter().copied());
+    let child = command
         .env("RUST_LOG", rust_log)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -4333,5 +4347,672 @@ async fn probes_stay_out_of_the_info_log_but_appear_in_metrics() {
     assert!(
         !logs.contains("/health"),
         "health probes were access-logged:\n{logs}"
+    );
+}
+
+// ---- Observability: OpenTelemetry tracing ------------------------------------------
+
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+use opentelemetry_proto::tonic::common::v1::any_value::Value as OtelValue;
+use prost::Message;
+
+/// A span as the collector received it, flattened for easy assertions.
+#[derive(Debug, Clone)]
+struct ExportedSpan {
+    name: String,
+    service: String,
+    trace_id: String,
+    span_id: String,
+    parent_span_id: String,
+    kind: i32,
+    /// `STATUS_CODE_ERROR` is 2.
+    status_code: i32,
+    /// Number of span events (exported log lines); the gateway sends none.
+    events: usize,
+    attrs: std::collections::HashMap<String, String>,
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A fake OTLP/HTTP collector that accepts every export.
+async fn collector() -> MockServer {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/traces"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    server
+}
+
+/// Every span the collector has received so far, decoded from protobuf.
+async fn exported(collector: &MockServer) -> Vec<ExportedSpan> {
+    let mut out = Vec::new();
+    for req in collector.received_requests().await.unwrap_or_default() {
+        let batch = ExportTraceServiceRequest::decode(req.body.as_slice())
+            .expect("gateway sent valid OTLP protobuf");
+        for resource in batch.resource_spans {
+            let service = resource
+                .resource
+                .iter()
+                .flat_map(|r| &r.attributes)
+                .find(|kv| kv.key == "service.name")
+                .and_then(|kv| kv.value.as_ref())
+                .and_then(|v| match &v.value {
+                    Some(OtelValue::StringValue(s)) => Some(s.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            for scope in resource.scope_spans {
+                for span in scope.spans {
+                    let attrs = span
+                        .attributes
+                        .iter()
+                        .filter_map(|kv| {
+                            let v = match kv.value.as_ref()?.value.as_ref()? {
+                                OtelValue::StringValue(s) => s.clone(),
+                                OtelValue::IntValue(i) => i.to_string(),
+                                OtelValue::BoolValue(b) => b.to_string(),
+                                OtelValue::DoubleValue(d) => d.to_string(),
+                                _ => return None,
+                            };
+                            Some((kv.key.clone(), v))
+                        })
+                        .collect();
+                    out.push(ExportedSpan {
+                        name: span.name,
+                        service: service.clone(),
+                        trace_id: hex(&span.trace_id),
+                        span_id: hex(&span.span_id),
+                        parent_span_id: hex(&span.parent_span_id),
+                        kind: span.kind,
+                        status_code: span.status.map_or(0, |s| s.code),
+                        events: span.events.len(),
+                        attrs,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Polls until at least `count` spans named `name` have arrived (or panics).
+async fn wait_for_spans(collector: &MockServer, name: &str, count: usize) -> Vec<ExportedSpan> {
+    for _ in 0..100 {
+        let spans = exported(collector).await;
+        let matching = spans.iter().filter(|s| s.name == name).count();
+        if matching >= count {
+            return spans;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!(
+        "expected {count} `{name}` span(s); the collector has: {:?}",
+        exported(collector)
+            .await
+            .iter()
+            .map(|s| &s.name)
+            .collect::<Vec<_>>()
+    );
+}
+
+/// Gives the batch exporter time to send anything it was going to send.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(800)).await;
+}
+
+fn tracing_section(collector: &MockServer, extra: &str) -> String {
+    format!(
+        "\n[tracing]\notlp_endpoint = \"{}\"\n{extra}\n",
+        collector.uri()
+    )
+}
+
+fn by_name<'a>(spans: &'a [ExportedSpan], name: &str) -> Vec<&'a ExportedSpan> {
+    spans.iter().filter(|s| s.name == name).collect()
+}
+
+const REQUEST_SPAN: &str = "POST /v1/chat/completions";
+
+#[tokio::test]
+async fn a_request_becomes_a_trace_with_provider_and_cache_children() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_with_providers_and_usage(
+        &[openai_provider("secondary", &upstream, "\"gpt-*\"")],
+        &format!(
+            "{CACHE_CONFIG}{}",
+            tracing_section(&collector, "service_name = \"gw-e2e\"")
+        ),
+    )
+    .await;
+
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), deterministic_body(false))
+            .await
+            .status(),
+        200
+    );
+
+    let spans = wait_for_spans(&collector, REQUEST_SPAN, 1).await;
+    let spans = if by_name(&spans, "provider.call").is_empty() {
+        wait_for_spans(&collector, "provider.call", 1).await
+    } else {
+        spans
+    };
+    let request = by_name(&spans, REQUEST_SPAN)[0];
+    let provider = by_name(&spans, "provider.call")[0];
+    let cache = by_name(&spans, "cache.lookup")[0];
+
+    // One trace, with the request as root and the others beneath it.
+    assert_eq!(provider.trace_id, request.trace_id);
+    assert_eq!(cache.trace_id, request.trace_id);
+    assert_eq!(provider.parent_span_id, request.span_id);
+    assert_eq!(cache.parent_span_id, request.span_id);
+    assert_eq!(request.parent_span_id, "", "a fresh trace has no parent");
+
+    // Log lines are never exported as span events: their text can quote prompts.
+    assert!(spans.iter().all(|s| s.events == 0), "{spans:?}");
+
+    assert_eq!(request.service, "gw-e2e");
+    assert_eq!(request.kind, 2, "SPAN_KIND_SERVER");
+    assert_eq!(request.attrs["http.route"], "/v1/chat/completions");
+    assert_eq!(request.attrs["http.request.method"], "POST");
+    assert_eq!(request.attrs["http.response.status_code"], "200");
+    assert_eq!(request.attrs["client"], "test-client");
+    assert!(request.attrs.contains_key("request_id"));
+    assert_eq!(request.status_code, 0, "a 200 is not an error");
+
+    assert_eq!(provider.kind, 3, "SPAN_KIND_CLIENT");
+    assert_eq!(provider.attrs["provider"], "secondary");
+    assert_eq!(provider.attrs["outcome"], "success");
+    assert_eq!(provider.attrs["attempt"], "1");
+    assert_eq!(cache.attrs["result"], "miss");
+}
+
+#[tokio::test]
+async fn a_cache_hit_has_no_provider_span() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_with_providers_and_usage(
+        &[openai_provider("secondary", &upstream, "\"gpt-*\"")],
+        &format!("{CACHE_CONFIG}{}", tracing_section(&collector, "")),
+    )
+    .await;
+
+    gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+    gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+
+    wait_for_spans(&collector, REQUEST_SPAN, 2).await;
+    let spans = wait_for_spans(&collector, "cache.lookup", 2).await;
+    let mut results: Vec<_> = by_name(&spans, "cache.lookup")
+        .iter()
+        .map(|s| s.attrs["result"].clone())
+        .collect();
+    results.sort();
+    assert_eq!(results, ["hit", "miss"]);
+    assert_eq!(
+        by_name(&spans, "provider.call").len(),
+        1,
+        "only the miss called the provider"
+    );
+}
+
+#[tokio::test]
+async fn retries_and_fallbacks_are_separate_attempt_spans() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    let collector = collector().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(&primary, &secondary, &tracing_section(&collector, "")).await;
+
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        200
+    );
+
+    let spans = wait_for_spans(&collector, "provider.call", 2).await;
+    let calls = by_name(&spans, "provider.call");
+    let mut seen: Vec<_> = calls
+        .iter()
+        .map(|s| {
+            (
+                s.attrs["provider"].clone(),
+                s.attrs["outcome"].clone(),
+                s.status_code,
+            )
+        })
+        .collect();
+    seen.sort();
+    assert_eq!(
+        seen,
+        [
+            ("primary".to_owned(), "transient".to_owned(), 2),
+            ("secondary".to_owned(), "success".to_owned(), 0),
+        ]
+    );
+    // Both hang off the same request span.
+    assert_eq!(calls[0].parent_span_id, calls[1].parent_span_id);
+}
+
+#[tokio::test]
+async fn a_failed_request_is_marked_as_an_error() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    mock_openai_status(&upstream, 503, ERROR_503).await;
+    let gw = single_provider_gateway(&upstream, &tracing_section(&collector, "")).await;
+
+    let status = gw
+        .chat(Some(GATEWAY_KEY), chat_body(false))
+        .await
+        .status()
+        .as_u16();
+    assert!(status >= 500, "status was {status}");
+
+    let spans = wait_for_spans(&collector, REQUEST_SPAN, 1).await;
+    let request = by_name(&spans, REQUEST_SPAN)[0];
+    assert_eq!(request.status_code, 2, "5xx responses are errors");
+    assert_eq!(
+        request.attrs["http.response.status_code"],
+        status.to_string()
+    );
+}
+
+#[tokio::test]
+async fn an_incoming_traceparent_continues_the_callers_trace() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = single_provider_gateway(&upstream, &tracing_section(&collector, "")).await;
+
+    let trace_id = "4bf92f3577b34da6a3ce929d0e0e4736";
+    let caller_span = "00f067aa0ba902b7";
+    let traceparent = format!("00-{trace_id}-{caller_span}-01");
+    gw.chat_with_headers(
+        Some(GATEWAY_KEY),
+        &[("traceparent", &traceparent)],
+        chat_body(false),
+    )
+    .await;
+
+    let spans = wait_for_spans(&collector, REQUEST_SPAN, 1).await;
+    let request = by_name(&spans, REQUEST_SPAN)[0];
+    assert_eq!(request.trace_id, trace_id);
+    assert_eq!(request.parent_span_id, caller_span);
+}
+
+#[tokio::test]
+async fn a_caller_that_did_not_sample_is_not_traced() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = single_provider_gateway(&upstream, &tracing_section(&collector, "")).await;
+
+    // Flags `00`: the caller decided not to record this trace. ParentBased
+    // sampling honours that even though sample_ratio is 1.0.
+    let traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00";
+    gw.chat_with_headers(
+        Some(GATEWAY_KEY),
+        &[("traceparent", traceparent)],
+        chat_body(false),
+    )
+    .await;
+
+    settle().await;
+    assert!(exported(&collector).await.is_empty());
+}
+
+#[tokio::test]
+async fn sample_ratio_zero_records_no_new_traces_but_follows_sampled_callers() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = single_provider_gateway(
+        &upstream,
+        &tracing_section(&collector, "sample_ratio = 0.0"),
+    )
+    .await;
+
+    for _ in 0..5 {
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+    }
+    settle().await;
+    assert!(
+        exported(&collector).await.is_empty(),
+        "nothing is sampled at 0.0"
+    );
+
+    // A caller that did sample still gets its trace continued.
+    let traceparent = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+    gw.chat_with_headers(
+        Some(GATEWAY_KEY),
+        &[("traceparent", traceparent)],
+        chat_body(false),
+    )
+    .await;
+    let spans = wait_for_spans(&collector, REQUEST_SPAN, 1).await;
+    assert_eq!(
+        by_name(&spans, REQUEST_SPAN)[0].trace_id,
+        "0af7651916cd43dd8448eb211c80319c"
+    );
+}
+
+#[tokio::test]
+async fn probes_and_scrapes_are_not_traced() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = single_provider_gateway(
+        &upstream,
+        &format!("{METRICS_SECTION}{}", tracing_section(&collector, "")),
+    )
+    .await;
+
+    for _ in 0..3 {
+        for path in ["/health", "/ready"] {
+            gw.http
+                .get(format!("{}{path}", gw.base))
+                .send()
+                .await
+                .unwrap();
+        }
+        scrape(&gw, Some(METRICS_KEY)).await;
+    }
+    gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+
+    let spans = wait_for_spans(&collector, REQUEST_SPAN, 1).await;
+    settle().await;
+    let spans = exported(&collector)
+        .await
+        .into_iter()
+        .chain(spans)
+        .collect::<Vec<_>>();
+    let routes: std::collections::HashSet<_> = spans
+        .iter()
+        .filter(|s| s.name != "provider.call" && s.name != "cache.lookup")
+        .map(|s| s.name.clone())
+        .collect();
+    assert_eq!(
+        routes,
+        [REQUEST_SPAN.to_owned()].into(),
+        "only the chat request is traced"
+    );
+}
+
+#[tokio::test]
+async fn prompts_responses_and_keys_never_appear_in_exported_traces() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = single_provider_gateway(&upstream, &tracing_section(&collector, "")).await;
+
+    let secret_prompt = "zebra-quartz-prompt-7731 jane.doe@example.com";
+    let body = serde_json::json!({
+        "model": "gpt-4o-mini",
+        "messages": [{ "role": "user", "content": secret_prompt }],
+    });
+    gw.chat(Some(GATEWAY_KEY), body).await;
+    // A failure path too: its error text may quote the request.
+    gw.chat(Some("not-a-real-key"), chat_body(false)).await;
+
+    wait_for_spans(&collector, "provider.call", 1).await;
+    settle().await;
+
+    let mut everything = Vec::new();
+    for req in collector.received_requests().await.unwrap() {
+        everything.extend_from_slice(&req.body);
+    }
+    assert!(!everything.is_empty());
+    let text = String::from_utf8_lossy(&everything);
+    // Positive control: the scan can see real content (the model name is an
+    // attribute), so "not found" below means something.
+    assert!(text.contains("gpt-4o-mini"), "decoded export looks empty");
+    for needle in [
+        "zebra-quartz-prompt-7731",
+        "jane.doe@example.com",
+        GATEWAY_KEY,
+        UPSTREAM_KEY,
+        "not-a-real-key",
+        "Hello", // text of the canned completion
+    ] {
+        assert!(
+            !text.contains(needle),
+            "`{needle}` leaked into exported traces"
+        );
+    }
+}
+
+#[tokio::test]
+async fn export_headers_from_the_environment_are_sent_to_the_collector() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = single_provider_gateway(
+        &upstream,
+        &tracing_section(&collector, "headers_env = \"GW_TEST_OTLP_HEADERS\""),
+    )
+    .await;
+
+    gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+    wait_for_spans(&collector, REQUEST_SPAN, 1).await;
+
+    let received = collector.received_requests().await.unwrap();
+    assert!(!received.is_empty());
+    for req in &received {
+        assert_eq!(req.headers["x-test-token"], "otlp-secret-token");
+        assert_eq!(req.headers["content-type"], "application/x-protobuf");
+    }
+}
+
+#[tokio::test]
+async fn no_tracing_section_means_no_exports_at_all() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_gateway(&upstream).await;
+
+    gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+    settle().await;
+    assert!(collector.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_flushes_spans_that_are_still_buffered() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = spawn_captured_with_env(
+        |listen| {
+            format!(
+                "{}{}{}",
+                gateway_header(listen),
+                openai_provider("openai", &upstream, "\"gpt-*\""),
+                tracing_section(&collector, ""),
+            )
+        },
+        "info",
+        // Ten minutes: only the flush at shutdown can deliver the spans.
+        &[("OTEL_BSP_SCHEDULE_DELAY", "600000")],
+    )
+    .await;
+    let client = reqwest::Client::new();
+    let resp = client
+        .post(format!("{}/v1/chat/completions", gw.base))
+        .bearer_auth(GATEWAY_KEY)
+        .json(&chat_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    settle().await;
+    assert!(
+        exported(&collector).await.is_empty(),
+        "the batch timer is far in the future, so nothing is sent yet"
+    );
+
+    gw.sigterm();
+    let (status, logs) = gw.finish(Duration::from_secs(15)).await;
+    assert!(status.success(), "{logs}");
+    assert!(logs.contains("trace exporter flushed"), "{logs}");
+    let spans = exported(&collector).await;
+    assert!(by_name(&spans, REQUEST_SPAN).len() == 1, "{spans:?}");
+}
+
+#[tokio::test]
+async fn an_unreachable_collector_never_fails_requests_or_blocks_shutdown() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = spawn_captured(
+        |listen| {
+            format!(
+                "{}{}\n[tracing]\notlp_endpoint = \"http://127.0.0.1:1\"\n",
+                gateway_header(listen),
+                openai_provider("openai", &upstream, "\"gpt-*\""),
+            )
+        },
+        "warn",
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    for _ in 0..3 {
+        let resp = client
+            .post(format!("{}/v1/chat/completions", gw.base))
+            .bearer_auth(GATEWAY_KEY)
+            .json(&chat_body(false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200, "tracing trouble must not fail requests");
+    }
+    settle().await;
+
+    gw.sigterm();
+    let started = std::time::Instant::now();
+    let (status, logs) = gw.finish(Duration::from_secs(20)).await;
+    assert!(status.success(), "{logs}");
+    assert!(
+        started.elapsed() < Duration::from_secs(12),
+        "shutdown took {:?}",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn bad_tracing_settings_stop_startup() {
+    for (body, needle) in [
+        ("otlp_endpoint = \"not a url\"", "otlp_endpoint"),
+        (
+            "otlp_endpoint = \"http://c:4318\"\nsample_ratio = 2.0",
+            "sample_ratio",
+        ),
+    ] {
+        let config = write_config(
+            "127.0.0.1:0",
+            "http://127.0.0.1:1",
+            "",
+            &format!("\n[tracing]\n{body}\n"),
+        );
+        let output = gateway_command(&config)
+            .output()
+            .await
+            .expect("run gateway binary");
+        let _ = std::fs::remove_file(&config);
+
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("[tracing]") && stderr.contains(needle),
+            "stderr was: {stderr}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn provider_error_text_that_quotes_the_prompt_stays_out_of_traces() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    // Providers sometimes echo part of the request in their error message.
+    let error = r#"{"error":{"message":"invalid input near: zebra-quartz-prompt-9921","type":"invalid_request_error"}}"#;
+    mock_openai_status(&upstream, 400, error).await;
+    let gw = single_provider_gateway(&upstream, &tracing_section(&collector, "")).await;
+
+    let status = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status();
+    assert_eq!(status, 400);
+
+    let spans = wait_for_spans(&collector, "provider.call", 1).await;
+    let call = by_name(&spans, "provider.call")[0];
+    // Positive control: the failure *was* recorded, as a kind only.
+    assert_eq!(call.attrs["outcome"], "rejected");
+    assert_eq!(call.status_code, 2);
+
+    settle().await;
+    let mut everything = Vec::new();
+    for req in collector.received_requests().await.unwrap() {
+        everything.extend_from_slice(&req.body);
+    }
+    assert!(
+        !String::from_utf8_lossy(&everything).contains("zebra-quartz-prompt-9921"),
+        "provider error text reached the trace"
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_request_is_traced_without_caching_or_leaking_chunks() {
+    let upstream = MockServer::start().await;
+    let collector = collector().await;
+    mock_upstream_chat(&upstream, sse_response(STREAM)).await;
+    let gw = start_with_providers_and_usage(
+        &[openai_provider("secondary", &upstream, "\"gpt-*\"")],
+        &format!("{CACHE_CONFIG}{}", tracing_section(&collector, "")),
+    )
+    .await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(true)).await;
+    assert_eq!(resp.status(), 200);
+    let streamed = resp.text().await.unwrap();
+    assert!(
+        streamed.contains("data:"),
+        "the client still gets its stream"
+    );
+
+    wait_for_spans(&collector, REQUEST_SPAN, 1).await;
+    let spans = wait_for_spans(&collector, "provider.call", 1).await;
+    let request = by_name(&spans, REQUEST_SPAN)[0];
+    let call = by_name(&spans, "provider.call")[0];
+    assert_eq!(call.trace_id, request.trace_id);
+    assert_eq!(call.parent_span_id, request.span_id);
+    assert_eq!(call.attrs["outcome"], "success");
+    // Streams never use the cache, and the cache stage is not entered for them.
+    assert!(by_name(&spans, "cache.lookup").is_empty());
+
+    settle().await;
+    let mut everything = Vec::new();
+    for req in collector.received_requests().await.unwrap() {
+        everything.extend_from_slice(&req.body);
+    }
+    // Text the model streamed back must not be in the exported trace. Take the
+    // first chunk that actually has content (the opening one is empty) and
+    // fail loudly if the fixture has none, so this check cannot go vacuous.
+    let streamed_word = STREAM
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .filter_map(|d| serde_json::from_str::<Value>(d).ok())
+        .find_map(|v| {
+            v["choices"][0]["delta"]["content"]
+                .as_str()
+                .filter(|c| !c.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .expect("the stream fixture has a content chunk");
+    assert!(
+        !String::from_utf8_lossy(&everything).contains(streamed_word.trim()),
+        "streamed text `{streamed_word}` leaked into the trace"
     );
 }

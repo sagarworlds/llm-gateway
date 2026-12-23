@@ -11,6 +11,7 @@ pub mod middleware;
 pub mod readiness;
 pub mod routes;
 pub mod sse;
+pub mod telemetry;
 
 pub use admin::AdminState;
 pub use catalog::ModelCatalog;

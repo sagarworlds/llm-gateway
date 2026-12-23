@@ -3,12 +3,13 @@
 
 use std::time::{Duration, Instant};
 
-use axum::extract::{Request, State};
+use axum::extract::{MatchedPath, Request, State};
 use axum::http::{HeaderName, HeaderValue};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use gateway_core::GatewayError;
 use tracing::Instrument;
+use tracing_opentelemetry::OpenTelemetrySpanExt as _;
 
 use crate::api_error::ApiError;
 
@@ -34,6 +35,11 @@ pub struct HttpSettings {
 #[derive(Debug, Clone)]
 pub struct RequestId(pub String);
 
+/// Probes and scrapes: polled constantly, so logged at debug and never traced.
+fn is_probe_path(path: &str) -> bool {
+    matches!(path, "/health" | "/ready" | "/metrics")
+}
+
 /// Gives every request an id and a logging span, and writes the access log.
 ///
 /// Everything logged while the request is handled inherits the span, so each
@@ -54,8 +60,47 @@ pub async fn request_context(mut req: Request, next: Next) -> Response {
     let path = req.uri().path().to_owned();
     req.extensions_mut().insert(RequestId(id.clone()));
 
-    // `client` is filled in by the chat handler once the caller is known.
-    let span = tracing::info_span!("request", request_id = %id, client = tracing::field::Empty);
+    // The route template (not the raw path) names the trace, so traces group
+    // by endpoint whatever callers request.
+    let route = req
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("unmatched", MatchedPath::as_str)
+        .to_owned();
+    let is_probe = is_probe_path(&path);
+    let parent = crate::telemetry::extract_parent_context(req.headers());
+
+    // `client` is filled in by the chat handler once the caller is known. Probes
+    // get a debug-level span: still in the logs when asked for, but never
+    // exported as traces, where polling would drown out real requests.
+    // The `otel.*` and `http.*` fields are OpenTelemetry attributes; they are
+    // inert unless trace export is configured.
+    macro_rules! request_span {
+        ($level:expr) => {
+            tracing::span!(
+                $level,
+                "request",
+                request_id = %id,
+                client = tracing::field::Empty,
+                otel.name = tracing::field::Empty,
+                otel.kind = "server",
+                otel.status_code = tracing::field::Empty,
+                http.request.method = %method,
+                http.route = %route,
+                http.response.status_code = tracing::field::Empty,
+            )
+        };
+    }
+    let span = if is_probe {
+        request_span!(tracing::Level::DEBUG)
+    } else {
+        request_span!(tracing::Level::INFO)
+    };
+    // Continue the caller's trace if it sent a `traceparent`; a no-op when no
+    // trace context arrived or export is off.
+    let _ = span.set_parent(parent);
+    span.record("otel.name", format!("{method} {route}"));
+
     let started = Instant::now();
     let mut response = next.run(req).instrument(span.clone()).await;
 
@@ -63,8 +108,12 @@ pub async fn request_context(mut req: Request, next: Next) -> Response {
         response.headers_mut().insert(REQUEST_ID_HEADER, value);
     }
     let status = response.status().as_u16();
+    span.record("http.response.status_code", status);
+    if status >= 500 {
+        span.record("otel.status_code", "ERROR");
+    }
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if matches!(path.as_str(), "/health" | "/ready" | "/metrics") {
+    if is_probe {
         // Probes and scrapers poll constantly; keep them out of the normal log.
         tracing::debug!(parent: &span, %method, %path, status, latency_ms, "request completed");
     } else {
