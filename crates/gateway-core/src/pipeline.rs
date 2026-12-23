@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use futures::future::BoxFuture;
 use futures::StreamExt;
+use tracing::Instrument;
 
 use crate::caching::{CacheLookup, ResponseCaching};
 use crate::error::{GatewayError, ProviderError};
@@ -239,31 +240,34 @@ impl Gateway {
         // asked for too; dropping it (any early return below) frees them.
         let mut flight = None;
         match (&self.caching, req.stream) {
-            (Some(caching), false) => match caching.lookup(ctx, req).await {
-                CacheLookup::Hit(resp) => {
-                    return Ok(self
-                        .serve_cached(ctx, req, resp, &map, started, CacheResult::Hit)
-                        .await);
+            (Some(caching), false) => {
+                // Its duration is the time spent waiting on the cache, which for a
+                // coalesced request includes waiting for the leader's fetch.
+                let span = tracing::info_span!("cache.lookup", result = tracing::field::Empty);
+                let lookup = caching.lookup(ctx, req).instrument(span.clone()).await;
+                let result = match &lookup {
+                    CacheLookup::Hit(_) => CacheResult::Hit,
+                    CacheLookup::Coalesced(_) => CacheResult::Coalesced,
+                    CacheLookup::Lead(_) | CacheLookup::Miss(Some(_)) => CacheResult::Miss,
+                    CacheLookup::Miss(None) => CacheResult::Bypass,
+                };
+                span.record("result", result.as_str());
+                match lookup {
+                    CacheLookup::Hit(resp) | CacheLookup::Coalesced(resp) => {
+                        return Ok(self
+                            .serve_cached(ctx, req, resp, &map, started, result)
+                            .await);
+                    }
+                    CacheLookup::Lead(lead) => {
+                        flight = Some(lead);
+                        self.observe(|o| o.cache_result(&ctx.client, result));
+                    }
+                    CacheLookup::Miss(key) => {
+                        store_key = key;
+                        self.observe(|o| o.cache_result(&ctx.client, result));
+                    }
                 }
-                CacheLookup::Coalesced(resp) => {
-                    return Ok(self
-                        .serve_cached(ctx, req, resp, &map, started, CacheResult::Coalesced)
-                        .await);
-                }
-                CacheLookup::Lead(lead) => {
-                    flight = Some(lead);
-                    self.observe(|o| o.cache_result(&ctx.client, CacheResult::Miss));
-                }
-                CacheLookup::Miss(key) => {
-                    let result = if key.is_some() {
-                        CacheResult::Miss
-                    } else {
-                        CacheResult::Bypass
-                    };
-                    store_key = key;
-                    self.observe(|o| o.cache_result(&ctx.client, result));
-                }
-            },
+            }
             // The cache is on but streams never use it.
             (Some(_), true) => {
                 self.observe(|o| o.cache_result(&ctx.client, CacheResult::Bypass));
@@ -414,8 +418,21 @@ impl Gateway {
             let mut retries = 0;
             loop {
                 let attempt_started = Instant::now();
-                match attempt(candidate).await {
+                // One span per call, so retries and fallbacks show up as separate
+                // children of the request. Only the failure *kind* is recorded:
+                // provider error messages can quote parts of the request.
+                let span = tracing::info_span!(
+                    "provider.call",
+                    provider = name,
+                    model,
+                    attempt = retries + 1,
+                    otel.kind = "client",
+                    outcome = tracing::field::Empty,
+                    otel.status_code = tracing::field::Empty,
+                );
+                match attempt(candidate).instrument(span.clone()).await {
                     Ok(value) => {
+                        span.record("outcome", AttemptOutcome::Success.as_str());
                         self.observe(|o| {
                             o.provider_attempt(
                                 name,
@@ -430,12 +447,14 @@ impl Gateway {
                     }
                     Err(err) => {
                         log_provider_failure(ctx, model, &err);
+                        let outcome = if err.retryable {
+                            AttemptOutcome::Transient
+                        } else {
+                            AttemptOutcome::Rejected
+                        };
+                        span.record("outcome", outcome.as_str());
+                        span.record("otel.status_code", "ERROR");
                         self.observe(|o| {
-                            let outcome = if err.retryable {
-                                AttemptOutcome::Transient
-                            } else {
-                                AttemptOutcome::Rejected
-                            };
                             o.provider_attempt(name, outcome, attempt_started.elapsed());
                         });
                         if let Some(health) = &self.health {
@@ -2041,5 +2060,209 @@ mod tests {
                 "attempt:last:Success",
             ]
         );
+    }
+
+    // ---- trace spans ----
+
+    type FieldMap = std::collections::BTreeMap<String, String>;
+
+    /// A span as it was when it closed.
+    struct Finished {
+        thread: std::thread::ThreadId,
+        name: String,
+        fields: FieldMap,
+    }
+
+    /// Records every span that closes, process-wide. It is installed as the
+    /// *global* subscriber on purpose: with per-test (thread-local) subscribers,
+    /// `tracing` can cache a span callsite as disabled after a thread with no
+    /// subscriber registers it first, and tests running in parallel then lose
+    /// their spans at random. Each test reads back only its own thread's spans.
+    #[derive(Default)]
+    struct SpanStore {
+        open: Mutex<std::collections::HashMap<u64, Finished>>,
+        done: Mutex<Vec<Finished>>,
+    }
+
+    struct Fields<'a>(&'a mut FieldMap);
+    impl tracing::field::Visit for Fields<'_> {
+        fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+            self.0.insert(
+                f.name().to_owned(),
+                format!("{v:?}").trim_matches('"').to_owned(),
+            );
+        }
+    }
+
+    struct StoreLayer(&'static SpanStore);
+    impl<S> tracing_subscriber::Layer<S> for StoreLayer
+    where
+        S: tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a>,
+    {
+        fn on_new_span(
+            &self,
+            attrs: &tracing::span::Attributes<'_>,
+            id: &tracing::Id,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            let mut fields = FieldMap::new();
+            attrs.record(&mut Fields(&mut fields));
+            self.0.open.lock().unwrap().insert(
+                id.into_u64(),
+                Finished {
+                    thread: std::thread::current().id(),
+                    name: attrs.metadata().name().to_owned(),
+                    fields,
+                },
+            );
+        }
+        fn on_record(
+            &self,
+            id: &tracing::Id,
+            values: &tracing::span::Record<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if let Some(span) = self.0.open.lock().unwrap().get_mut(&id.into_u64()) {
+                values.record(&mut Fields(&mut span.fields));
+            }
+        }
+        fn on_close(&self, id: tracing::Id, _: tracing_subscriber::layer::Context<'_, S>) {
+            if let Some(span) = self.0.open.lock().unwrap().remove(&id.into_u64()) {
+                self.0.done.lock().unwrap().push(span);
+            }
+        }
+    }
+
+    /// The spans closed on the calling test's thread.
+    struct SpanLog {
+        thread: std::thread::ThreadId,
+        store: &'static SpanStore,
+    }
+
+    impl Default for SpanLog {
+        fn default() -> Self {
+            use tracing_subscriber::layer::SubscriberExt;
+            static STORE: std::sync::OnceLock<&'static SpanStore> = std::sync::OnceLock::new();
+            let store = *STORE.get_or_init(|| {
+                let store: &'static SpanStore = Box::leak(Box::default());
+                tracing::subscriber::set_global_default(
+                    tracing_subscriber::registry().with(StoreLayer(store)),
+                )
+                .expect("no other global subscriber in the core test binary");
+                store
+            });
+            Self {
+                thread: std::thread::current().id(),
+                store,
+            }
+        }
+    }
+
+    impl SpanLog {
+        /// Closed spans with this name, in the order they closed.
+        fn named(&self, name: &str) -> Vec<FieldMap> {
+            self.store
+                .done
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|s| s.thread == self.thread && s.name == name)
+                .map(|s| s.fields.clone())
+                .collect()
+        }
+    }
+
+    #[tokio::test]
+    async fn each_provider_attempt_gets_a_span_with_its_outcome() {
+        let log = SpanLog::default();
+        let gw = chain(vec![
+            Sequenced::new("flaky", vec![Err(true)]),
+            Sequenced::new("fine", vec![Ok(())]),
+        ]);
+
+        call(&gw, false).await.unwrap();
+
+        let spans = log.named("provider.call");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0]["provider"], "flaky");
+        assert_eq!(spans[0]["outcome"], "transient");
+        assert_eq!(spans[0]["otel.status_code"], "ERROR");
+        assert_eq!(spans[1]["provider"], "fine");
+        assert_eq!(spans[1]["outcome"], "success");
+        assert!(
+            !spans[1].contains_key("otel.status_code"),
+            "success is not an error"
+        );
+        assert!(spans.iter().all(|s| s["otel.kind"] == "client"));
+    }
+
+    #[tokio::test]
+    async fn retries_are_separate_numbered_spans() {
+        let log = SpanLog::default();
+        let gw = chain(vec![Sequenced::new("only", vec![Err(true), Ok(())])])
+            .with_retry_policy(Retries::new(1));
+
+        call(&gw, false).await.unwrap();
+
+        let attempts: Vec<_> = log
+            .named("provider.call")
+            .into_iter()
+            .map(|s| (s["attempt"].clone(), s["outcome"].clone()))
+            .collect();
+        assert_eq!(
+            attempts,
+            [
+                ("1".into(), "transient".into()),
+                ("2".into(), "success".into())
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rejection_is_marked_rejected_and_carries_no_error_text() {
+        let log = SpanLog::default();
+        let gw = chain(vec![Sequenced::new("strict", vec![Err(false)])]);
+
+        assert!(call(&gw, false).await.is_err());
+
+        let span = &log.named("provider.call")[0];
+        assert_eq!(span["outcome"], "rejected");
+        // Provider error text can quote the request, so only the kind is kept.
+        assert!(
+            span.keys()
+                .all(|k| !k.contains("error") && !k.contains("message")),
+            "{span:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cache_lookups_record_their_result() {
+        let log = SpanLog::default();
+        let gw = cached_gateway(Arc::new(CountingProvider::default()));
+        let mut ctx = gw.authenticate("r", Some("good")).unwrap();
+
+        gw.handle(&ctx, &request(false)).await.unwrap(); // miss
+        gw.handle(&ctx, &request(false)).await.unwrap(); // hit
+        ctx.cache_preference = CachePreference::Off;
+        gw.handle(&ctx, &request(false)).await.unwrap(); // opted out
+
+        let results: Vec<_> = log
+            .named("cache.lookup")
+            .into_iter()
+            .map(|s| s["result"].clone())
+            .collect();
+        assert_eq!(results, ["miss", "hit", "bypass"]);
+        // Only the miss and the opted-out request reached a provider.
+        assert_eq!(log.named("provider.call").len(), 2);
+    }
+
+    #[tokio::test]
+    async fn no_cache_span_when_the_cache_is_off() {
+        let log = SpanLog::default();
+        let gw = gateway(vec![Arc::new(CountingProvider::default())]);
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+        gw.handle(&ctx, &request(false)).await.unwrap();
+        assert!(log.named("cache.lookup").is_empty());
+        assert_eq!(log.named("provider.call").len(), 1);
     }
 }
