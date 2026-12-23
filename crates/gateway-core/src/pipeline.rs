@@ -8,6 +8,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
+use futures::future::BoxFuture;
 use futures::StreamExt;
 
 use crate::caching::{CacheLookup, ResponseCaching};
@@ -17,6 +18,7 @@ use crate::metering::{
     client_wants_usage, hide_usage, request_stream_usage, StreamCall, UsageMeter,
 };
 use crate::redaction::RedactionStage;
+use crate::resilience::{ProviderHealth, RetryPolicy};
 use crate::traits::{Authenticator, Candidate, ModelPolicy, RateLimiter, Redactor, RoutingPolicy};
 use crate::types::{
     CachePreference, CacheStatus, ChatRequest, ChatResponse, ChatStream, ClientId, RedactionMap,
@@ -59,6 +61,10 @@ pub struct Gateway {
     meter: Option<Arc<UsageMeter>>,
     /// `None` disables response caching.
     caching: Option<ResponseCaching>,
+    /// `None` means providers are always tried in order (no circuit breaker).
+    health: Option<Arc<dyn ProviderHealth>>,
+    /// `None` means a failed last-resort provider is not retried.
+    retry: Option<Arc<dyn RetryPolicy>>,
     /// `None` disables PII redaction.
     redaction: Option<RedactionStage>,
 }
@@ -73,6 +79,8 @@ impl Gateway {
             models: None,
             meter: None,
             caching: None,
+            health: None,
+            retry: None,
             redaction: None,
         }
     }
@@ -89,6 +97,19 @@ impl Gateway {
         self.models
             .as_ref()
             .is_none_or(|policy| policy.allows(client, model))
+    }
+
+    /// Enables a circuit breaker: providers that keep failing are skipped
+    /// while an alternative exists.
+    pub fn with_provider_health(mut self, health: Arc<dyn ProviderHealth>) -> Self {
+        self.health = Some(health);
+        self
+    }
+
+    /// Enables retrying the last-resort provider on transient failures.
+    pub fn with_retry_policy(mut self, retry: Arc<dyn RetryPolicy>) -> Self {
+        self.retry = Some(retry);
+        self
     }
 
     /// Enables per-client rate limiting.
@@ -288,37 +309,102 @@ impl Gateway {
             )
     }
 
-    /// Tries each candidate in order until one answers. Only retryable
-    /// failures move on to the next candidate; anything else ends the chain
-    /// (see [`final_error`] for what is reported).
-    async fn complete_with_fallback(
-        &self,
+    /// Walks `candidates` in order until `attempt` succeeds, applying fallback,
+    /// the circuit breaker and retry. Shared by complete and streaming calls so
+    /// the two cannot drift apart.
+    ///
+    /// * Only retryable failures move on to the next candidate; anything else
+    ///   ends the chain (see [`final_error`] for what is reported).
+    /// * A candidate the circuit breaker reports as down is skipped, unless it
+    ///   is the last one: the final candidate is always tried, so a wrong
+    ///   breaker can never turn into a total outage.
+    /// * Only the last candidate is retried (after backoff), because with a
+    ///   fallback available moving on beats hammering a failing provider.
+    ///
+    /// Returns the successful value and the candidate that produced it.
+    async fn run_chain<'a, T>(
+        &'a self,
         ctx: &RequestContext,
-        req: &ChatRequest,
-        candidates: &[Candidate],
-        started: Instant,
-    ) -> Result<ChatResponse, GatewayError> {
+        model: &str,
+        candidates: &'a [Candidate],
+        attempt: impl Fn(&'a Candidate) -> BoxFuture<'a, Result<T, ProviderError>>,
+    ) -> Result<(T, &'a Candidate), GatewayError> {
         let mut failures = Vec::new();
-        for candidate in candidates {
-            // Each provider is asked for the model name it serves.
-            let upstream = candidate.request_for(req);
-            match candidate.provider.complete(&upstream).await {
-                Ok(resp) => {
-                    self.record_usage(ctx, &upstream.model, &resp, started)
-                        .await;
-                    return Ok(resp);
+        let last = candidates.len().saturating_sub(1);
+        for (index, candidate) in candidates.iter().enumerate() {
+            let name = candidate.provider.name();
+            if let Some(health) = &self.health {
+                if !health.try_acquire(name) && index != last {
+                    tracing::debug!(
+                        request_id = %ctx.request_id,
+                        provider = name,
+                        "skipping provider: circuit open"
+                    );
+                    continue;
                 }
-                Err(err) => {
-                    log_provider_failure(ctx, &req.model, &err);
-                    let retryable = err.retryable;
-                    failures.push(err);
-                    if !retryable {
+            }
+
+            let mut retries = 0;
+            loop {
+                match attempt(candidate).await {
+                    Ok(value) => {
+                        if let Some(health) = &self.health {
+                            health.record_success(name);
+                        }
+                        return Ok((value, candidate));
+                    }
+                    Err(err) => {
+                        log_provider_failure(ctx, model, &err);
+                        if let Some(health) = &self.health {
+                            // Only transient failures say the provider is
+                            // unwell; a client error shows it is answering.
+                            if err.retryable {
+                                health.record_failure(name);
+                            } else {
+                                health.record_success(name);
+                            }
+                        }
+                        if err.retryable && index == last {
+                            if let Some(retry) = &self.retry {
+                                if retry.backoff(retries, &err).await {
+                                    retries += 1;
+                                    continue;
+                                }
+                            }
+                        }
+                        let retryable = err.retryable;
+                        failures.push(err);
+                        if !retryable {
+                            return Err(final_error(failures));
+                        }
                         break;
                     }
                 }
             }
         }
         Err(final_error(failures))
+    }
+
+    /// Completes a request through the candidate chain (see [`Self::run_chain`]).
+    async fn complete_with_fallback<'a>(
+        &'a self,
+        ctx: &RequestContext,
+        req: &'a ChatRequest,
+        candidates: &'a [Candidate],
+        started: Instant,
+    ) -> Result<ChatResponse, GatewayError> {
+        let ((resp, model), _) = self
+            .run_chain(ctx, &req.model, candidates, |candidate| {
+                Box::pin(async move {
+                    // Each provider is asked for the model name it serves.
+                    let upstream = candidate.request_for(req);
+                    let resp = candidate.provider.complete(&upstream).await?;
+                    Ok((resp, upstream.model.clone()))
+                })
+            })
+            .await?;
+        self.record_usage(ctx, &model, &resp, started).await;
+        Ok(resp)
     }
 
     /// Records usage for a provider-served complete response.
@@ -352,11 +438,11 @@ impl Gateway {
     /// possible until the first chunk is committed, so a stream is accepted
     /// once its first item has arrived intact; failures after that are
     /// delivered to the client as stream errors.
-    async fn stream_with_fallback(
-        &self,
+    async fn stream_with_fallback<'a>(
+        &'a self,
         ctx: &RequestContext,
-        req: &ChatRequest,
-        candidates: &[Candidate],
+        req: &'a ChatRequest,
+        candidates: &'a [Candidate],
         started: Instant,
         map: Arc<RedactionMap>,
     ) -> Result<(ChatStream, String), GatewayError> {
@@ -366,44 +452,38 @@ impl Gateway {
             None => (req.clone(), client_wants_usage(req)),
         };
 
-        let mut failures = Vec::new();
-        for candidate in candidates {
-            let provider = &candidate.provider;
-            let sent = candidate.request_for(&upstream_req);
-            let mut stream = match open_stream(provider.as_ref(), &sent).await {
-                Ok(stream) => stream,
-                Err(err) => {
-                    log_provider_failure(ctx, &req.model, &err);
-                    let retryable = err.retryable;
-                    failures.push(err);
-                    if !retryable {
-                        break;
-                    }
-                    continue;
-                }
-            };
-            // Restore innermost so metering and logging see the final text flow.
-            if let Some(stage) = &self.redaction {
-                stream = stage.restore_stream(stream, map);
-            }
-            if let Some(meter) = &self.meter {
-                let call = StreamCall {
-                    ctx: ctx.clone(),
-                    provider: provider.name().to_owned(),
-                    // The name the provider was asked for, which is what
-                    // prices and usage reports are keyed by.
-                    model: sent.model.clone(),
-                    started,
-                };
-                stream = meter.clone().wrap_stream(stream, call, client_wants_usage);
-            } else if !client_wants_usage {
-                // No meter to strip it, but some adapters always report usage.
-                stream = hide_usage(stream);
-            }
-            let stream = log_stream_errors(ctx.clone(), req.model.clone(), stream);
-            return Ok((stream, provider.name().to_owned()));
+        let upstream_req = &upstream_req;
+        let ((mut stream, sent_model), candidate) = self
+            .run_chain(ctx, &req.model, candidates, |candidate| {
+                Box::pin(async move {
+                    let sent = candidate.request_for(upstream_req);
+                    let stream = open_stream(candidate.provider.as_ref(), &sent).await?;
+                    Ok((stream, sent.model.clone()))
+                })
+            })
+            .await?;
+        let provider = &candidate.provider;
+
+        // Restore innermost so metering and logging see the final text flow.
+        if let Some(stage) = &self.redaction {
+            stream = stage.restore_stream(stream, map);
         }
-        Err(final_error(failures))
+        if let Some(meter) = &self.meter {
+            let call = StreamCall {
+                ctx: ctx.clone(),
+                provider: provider.name().to_owned(),
+                // The name the provider was asked for, which is what prices
+                // and usage reports are keyed by.
+                model: sent_model,
+                started,
+            };
+            stream = meter.clone().wrap_stream(stream, call, client_wants_usage);
+        } else if !client_wants_usage {
+            // No meter to strip it, but some adapters always report usage.
+            stream = hide_usage(stream);
+        }
+        let stream = log_stream_errors(ctx.clone(), req.model.clone(), stream);
+        Ok((stream, provider.name().to_owned()))
     }
 }
 
@@ -1379,5 +1459,240 @@ mod tests {
         assert!(gw.handle(&ctx, &request(false)).await.is_ok());
         // The first candidate answered, so the second is never tried.
         assert_eq!(provider.seen(), ["gpt-4o"]);
+    }
+
+    // ---- retry and circuit breaker ----
+
+    use std::collections::VecDeque;
+
+    /// Plays back a fixed list of outcomes, one per call, then repeats the last.
+    struct Sequenced {
+        name: &'static str,
+        outcomes: Mutex<VecDeque<Result<(), bool>>>, // Ok = answer, Err(retryable)
+        calls: AtomicUsize,
+    }
+
+    impl Sequenced {
+        fn new(name: &'static str, outcomes: Vec<Result<(), bool>>) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                outcomes: Mutex::new(outcomes.into()),
+                calls: AtomicUsize::new(0),
+            })
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+        fn next(&self) -> Result<(), ProviderError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let mut queue = self.outcomes.lock().unwrap();
+            let outcome = if queue.len() > 1 {
+                queue.pop_front().unwrap()
+            } else {
+                queue.front().cloned().unwrap_or(Ok(()))
+            };
+            outcome.map_err(|retryable| ProviderError {
+                provider: self.name.into(),
+                status: Some(if retryable { 503 } else { 400 }),
+                message: "failed".into(),
+                detail: None,
+                retryable,
+                retry_after: None,
+            })
+        }
+    }
+
+    #[async_trait]
+    impl LlmProvider for Sequenced {
+        fn name(&self) -> &str {
+            self.name
+        }
+        fn supports_model(&self, _: &str) -> bool {
+            true
+        }
+        async fn complete(&self, req: &ChatRequest) -> Result<ChatResponse, ProviderError> {
+            self.next()?;
+            Ok(ChatResponse {
+                id: "1".into(),
+                model: req.model.clone(),
+                provider: self.name.into(),
+                content: "ok".into(),
+                finish_reason: Some("stop".into()),
+                usage: None,
+            })
+        }
+        async fn stream(&self, _: &ChatRequest) -> Result<ChatStream, ProviderError> {
+            self.next()?;
+            Ok(Box::pin(futures::stream::iter(vec![Ok(ChatChunk {
+                content: Some("ok".into()),
+                ..Default::default()
+            })])))
+        }
+    }
+
+    /// Retries up to `max` times, without waiting.
+    struct Retries {
+        max: u32,
+        asked: AtomicUsize,
+    }
+    impl Retries {
+        fn new(max: u32) -> Arc<Self> {
+            Arc::new(Self {
+                max,
+                asked: AtomicUsize::new(0),
+            })
+        }
+    }
+    #[async_trait]
+    impl RetryPolicy for Retries {
+        async fn backoff(&self, retries_so_far: u32, _: &ProviderError) -> bool {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            retries_so_far < self.max
+        }
+    }
+
+    /// A health record where chosen providers are "down".
+    #[derive(Default)]
+    struct FakeHealth {
+        down: Vec<&'static str>,
+        events: Mutex<Vec<String>>,
+    }
+    impl ProviderHealth for FakeHealth {
+        fn try_acquire(&self, provider: &str) -> bool {
+            !self.down.contains(&provider)
+        }
+        fn record_success(&self, provider: &str) {
+            self.events.lock().unwrap().push(format!("ok:{provider}"));
+        }
+        fn record_failure(&self, provider: &str) {
+            self.events.lock().unwrap().push(format!("fail:{provider}"));
+        }
+    }
+
+    fn chain(providers: Vec<Arc<Sequenced>>) -> Gateway {
+        gateway_with_candidates(
+            providers
+                .into_iter()
+                .map(|p| Candidate::new(p as Arc<dyn LlmProvider>))
+                .collect(),
+        )
+    }
+
+    async fn call(gw: &Gateway, stream: bool) -> Result<GatewayReply, GatewayError> {
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+        gw.handle(&ctx, &request(stream)).await
+    }
+
+    #[tokio::test]
+    async fn only_the_last_candidate_is_retried() {
+        let first = Sequenced::new("first", vec![Err(true)]);
+        let last = Sequenced::new("last", vec![Err(true), Ok(())]);
+        let gw = chain(vec![first.clone(), last.clone()]).with_retry_policy(Retries::new(1));
+
+        let reply = call(&gw, false).await.unwrap();
+
+        assert_eq!(reply.provider, "last");
+        // Falling back beats retrying: the first provider is tried once.
+        assert_eq!((first.calls(), last.calls()), (1, 2));
+    }
+
+    #[tokio::test]
+    async fn a_lone_provider_is_retried_until_the_policy_gives_up() {
+        let only = Sequenced::new("only", vec![Err(true)]);
+        let policy = Retries::new(2);
+        let gw = chain(vec![only.clone()]).with_retry_policy(policy.clone());
+
+        match call(&gw, false).await.err().unwrap() {
+            GatewayError::AllProvidersFailed(errors) => assert_eq!(errors.len(), 1),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(only.calls(), 3, "1 try + 2 retries");
+        assert_eq!(
+            policy.asked.load(Ordering::SeqCst),
+            3,
+            "asked again after the last retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejections_and_unconfigured_retry_are_never_retried() {
+        let rejecting = Sequenced::new("rejecting", vec![Err(false)]);
+        let gw = chain(vec![rejecting.clone()]).with_retry_policy(Retries::new(5));
+        assert!(matches!(
+            call(&gw, false).await,
+            Err(GatewayError::ProviderRejected(_))
+        ));
+        assert_eq!(rejecting.calls(), 1);
+
+        let flaky = Sequenced::new("flaky", vec![Err(true)]);
+        let no_policy = chain(vec![flaky.clone()]);
+        assert!(call(&no_policy, false).await.is_err());
+        assert_eq!(flaky.calls(), 1, "no retry policy, no retry");
+    }
+
+    #[tokio::test]
+    async fn streams_are_retried_when_they_cannot_start() {
+        let only = Sequenced::new("only", vec![Err(true), Ok(())]);
+        let gw = chain(vec![only.clone()]).with_retry_policy(Retries::new(1));
+        let reply = call(&gw, true).await.unwrap();
+        assert!(matches!(reply.output, GatewayOutput::Stream(_)));
+        assert_eq!(only.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_provider_the_breaker_reports_down_is_skipped_when_an_alternative_exists() {
+        let down = Sequenced::new("down", vec![Ok(())]);
+        let up = Sequenced::new("up", vec![Ok(())]);
+        let health = Arc::new(FakeHealth {
+            down: vec!["down"],
+            ..Default::default()
+        });
+        let gw = chain(vec![down.clone(), up.clone()]).with_provider_health(health);
+
+        let reply = call(&gw, false).await.unwrap();
+
+        assert_eq!(reply.provider, "up");
+        assert_eq!(down.calls(), 0, "never contacted while its circuit is open");
+    }
+
+    #[tokio::test]
+    async fn the_last_candidate_is_tried_even_if_its_circuit_is_open() {
+        // Fail open: with nothing else to use, trying beats a guaranteed error.
+        let only = Sequenced::new("only", vec![Ok(())]);
+        let health = Arc::new(FakeHealth {
+            down: vec!["only"],
+            ..Default::default()
+        });
+        let gw = chain(vec![only.clone()]).with_provider_health(health);
+        assert!(call(&gw, false).await.is_ok());
+        assert_eq!(only.calls(), 1);
+
+        // Same when an earlier candidate is skipped and the last is also "down".
+        let a = Sequenced::new("a", vec![Ok(())]);
+        let b = Sequenced::new("b", vec![Ok(())]);
+        let health = Arc::new(FakeHealth {
+            down: vec!["a", "b"],
+            ..Default::default()
+        });
+        let gw = chain(vec![a.clone(), b.clone()]).with_provider_health(health);
+        assert_eq!(call(&gw, false).await.unwrap().provider, "b");
+        assert_eq!(a.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn outcomes_are_reported_to_the_health_record() {
+        let health = Arc::new(FakeHealth::default());
+        let flaky = Sequenced::new("flaky", vec![Err(true)]);
+        let fine = Sequenced::new("fine", vec![Ok(())]);
+        let gw = chain(vec![flaky, fine]).with_provider_health(health.clone());
+        call(&gw, false).await.unwrap();
+        assert_eq!(*health.events.lock().unwrap(), ["fail:flaky", "ok:fine"]);
+
+        // A client error shows the provider is answering, so it counts as healthy.
+        let health = Arc::new(FakeHealth::default());
+        let strict = Sequenced::new("strict", vec![Err(false)]);
+        let gw = chain(vec![strict]).with_provider_health(health.clone());
+        assert!(call(&gw, false).await.is_err());
+        assert_eq!(*health.events.lock().unwrap(), ["ok:strict"]);
     }
 }

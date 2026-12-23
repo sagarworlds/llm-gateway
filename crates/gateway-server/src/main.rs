@@ -11,9 +11,10 @@ use gateway_core::{
     UsageReader,
 };
 use gateway_policies::{
-    ClientLimit, ClientModelAllowlist, ConfigPricingTable, CustomPattern, FirstMatchRouting,
-    GovernorRateLimiter, MokaResponseCache, PriceEntry, RegexRedactor, RoutingRule, RuleRouting,
-    Sha256KeyStrategy, SqliteUsageStore, StaticKeyAuthenticator,
+    ClientLimit, ClientModelAllowlist, ConfigPricingTable, ConsecutiveFailureBreaker,
+    CustomPattern, ExponentialBackoff, FirstMatchRouting, GovernorRateLimiter, MokaResponseCache,
+    PriceEntry, RegexRedactor, RoutingRule, RuleRouting, Sha256KeyStrategy, SqliteUsageStore,
+    StaticKeyAuthenticator,
 };
 use gateway_providers::{
     AnthropicProvider, AnthropicSettings, OllamaProvider, OllamaSettings, OpenAiProvider,
@@ -288,6 +289,22 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
         .collect();
     if !limits.is_empty() {
         gateway = gateway.with_rate_limiter(Arc::new(GovernorRateLimiter::new(limits)));
+    }
+
+    if let Some(resilience) = &config.resilience {
+        if resilience.retries > 0 {
+            gateway = gateway.with_retry_policy(Arc::new(ExponentialBackoff::new(
+                resilience.retries,
+                resilience.retry_backoff,
+                resilience.max_retry_wait,
+            )));
+        }
+        if let Some(breaker) = &resilience.breaker {
+            gateway = gateway.with_provider_health(Arc::new(ConsecutiveFailureBreaker::new(
+                breaker.failure_threshold,
+                breaker.cooldown,
+            )));
+        }
     }
 
     let allowlists: Vec<(String, Vec<String>)> = config

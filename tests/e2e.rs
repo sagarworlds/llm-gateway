@@ -3229,3 +3229,327 @@ async fn models_is_an_empty_list_when_every_name_is_a_glob() {
         json!({ "object": "list", "data": [] })
     );
 }
+
+// ---- Reliability: retry and circuit breaker ------------------------------------------
+
+/// `[resilience]` with fast, deterministic settings for tests.
+fn resilience(extra: &str) -> String {
+    format!("\n[resilience]\nretry_backoff_ms = 10\n{extra}\n")
+}
+
+fn status_response(status: u16, body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_raw(body.as_bytes().to_vec(), "application/json")
+}
+
+/// Answers the first `times` requests with `first`, then every later one with `then`.
+async fn mock_sequence(
+    server: &MockServer,
+    first: ResponseTemplate,
+    times: u64,
+    then: ResponseTemplate,
+) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(first)
+        .up_to_n_times(times)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(then)
+        .mount(server)
+        .await;
+}
+
+async fn single_provider_gateway(upstream: &MockServer, tail: &str) -> TestGateway {
+    start_with_providers(&[openai_provider("openai", upstream, "\"gpt-*\"")], tail).await
+}
+
+#[tokio::test]
+async fn a_lone_provider_is_retried_after_a_transient_failure() {
+    let upstream = MockServer::start().await;
+    mock_sequence(
+        &upstream,
+        status_response(503, ERROR_503),
+        1,
+        status_response(200, COMPLETION),
+    )
+    .await;
+    let gw = single_provider_gateway(&upstream, &resilience("retries = 1")).await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(upstream_calls(&upstream).await, 2);
+}
+
+#[tokio::test]
+async fn without_a_resilience_section_nothing_is_retried() {
+    let upstream = MockServer::start().await;
+    mock_sequence(
+        &upstream,
+        status_response(503, ERROR_503),
+        1,
+        status_response(200, COMPLETION),
+    )
+    .await;
+    let gw = single_provider_gateway(&upstream, "").await;
+
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        502
+    );
+    assert_eq!(upstream_calls(&upstream).await, 1);
+}
+
+#[tokio::test]
+async fn the_upstream_retry_after_is_honoured() {
+    let upstream = MockServer::start().await;
+    mock_sequence(
+        &upstream,
+        status_response(429, ERROR_503).insert_header("retry-after", "1"),
+        1,
+        status_response(200, COMPLETION),
+    )
+    .await;
+    let gw = single_provider_gateway(&upstream, &resilience("retries = 1")).await;
+
+    let started = std::time::Instant::now();
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(upstream_calls(&upstream).await, 2);
+    // It waited as long as the provider asked (the 10 ms backoff alone would not).
+    assert!(
+        elapsed >= Duration::from_millis(950),
+        "waited only {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_after_beyond_the_cap_is_not_waited_for() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(
+        &upstream,
+        status_response(429, ERROR_503).insert_header("retry-after", "30"),
+    )
+    .await;
+    let gw = single_provider_gateway(
+        &upstream,
+        &resilience("retries = 3\nmax_retry_wait_secs = 2"),
+    )
+    .await;
+
+    let started = std::time::Instant::now();
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+
+    assert_eq!(resp.status(), 502);
+    assert_eq!(upstream_calls(&upstream).await, 1, "not retried");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "gave up at once"
+    );
+}
+
+#[tokio::test]
+async fn retries_stop_at_the_configured_limit() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, status_response(503, ERROR_503)).await;
+    let gw = single_provider_gateway(&upstream, &resilience("retries = 2")).await;
+
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        502
+    );
+    assert_eq!(
+        upstream_calls(&upstream).await,
+        3,
+        "one try plus two retries"
+    );
+}
+
+#[tokio::test]
+async fn falling_back_comes_before_retrying() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(&primary, &secondary, &resilience("retries = 3")).await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(provider_header(&resp).as_deref(), Some("secondary"));
+    assert_eq!(
+        upstream_calls(&primary).await,
+        1,
+        "no retry while a fallback exists"
+    );
+    assert_eq!(upstream_calls(&secondary).await, 1);
+}
+
+#[tokio::test]
+async fn rejections_are_never_retried() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, status_response(400, OPENAI_ERROR_400)).await;
+    let gw = single_provider_gateway(&upstream, &resilience("retries = 3")).await;
+
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        400
+    );
+    assert_eq!(upstream_calls(&upstream).await, 1);
+}
+
+#[tokio::test]
+async fn streams_are_retried_until_they_can_start() {
+    let upstream = MockServer::start().await;
+    mock_sequence(
+        &upstream,
+        status_response(503, ERROR_503),
+        1,
+        sse_response(STREAM),
+    )
+    .await;
+    let gw = single_provider_gateway(&upstream, &resilience("retries = 1")).await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(true)).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(sse_text(&resp.text().await.unwrap()), "Hello there");
+    assert_eq!(upstream_calls(&upstream).await, 2);
+}
+
+/// A breaker that opens after two failures and probes again after one second.
+const QUICK_BREAKER: &str = "retries = 0\nbreaker_failure_threshold = 2\nbreaker_cooldown_secs = 1";
+
+#[tokio::test]
+async fn a_failing_primary_is_skipped_until_its_cooldown_ends() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(&primary, &secondary, &resilience(QUICK_BREAKER)).await;
+
+    // Two failures open the circuit; every request is still answered by the fallback.
+    for _ in 0..2 {
+        assert_eq!(
+            gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+            200
+        );
+    }
+    assert_eq!(upstream_calls(&primary).await, 2);
+
+    // Open: the primary is not contacted at all.
+    for _ in 0..3 {
+        let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+        assert_eq!(provider_header(&resp).as_deref(), Some("secondary"));
+    }
+    assert_eq!(upstream_calls(&primary).await, 2, "skipped while open");
+
+    // After the cooldown one trial request goes to the primary; it fails again,
+    // so the circuit reopens and the primary is left alone once more.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        200
+    );
+    assert_eq!(upstream_calls(&primary).await, 3, "exactly one trial");
+    gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+    assert_eq!(upstream_calls(&primary).await, 3, "reopened");
+}
+
+#[tokio::test]
+async fn a_recovered_primary_takes_traffic_again() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_sequence(
+        &primary,
+        status_response(503, ERROR_503),
+        2,
+        status_response(200, COMPLETION),
+    )
+    .await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(&primary, &secondary, &resilience(QUICK_BREAKER)).await;
+
+    for _ in 0..3 {
+        let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+        assert_eq!(provider_header(&resp).as_deref(), Some("secondary"));
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    // The trial succeeds, the circuit closes, and the primary is preferred again.
+    for _ in 0..2 {
+        let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+        assert_eq!(provider_header(&resp).as_deref(), Some("primary"));
+    }
+}
+
+#[tokio::test]
+async fn the_only_provider_is_never_blocked_by_its_own_circuit() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, status_response(503, ERROR_503)).await;
+    let gw = single_provider_gateway(
+        &upstream,
+        &resilience("retries = 0\nbreaker_failure_threshold = 1\nbreaker_cooldown_secs = 60"),
+    )
+    .await;
+
+    for _ in 0..4 {
+        assert_eq!(
+            gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+            502
+        );
+    }
+    // Fail open: nothing else to use, so every request still reaches it.
+    assert_eq!(upstream_calls(&upstream).await, 4);
+}
+
+#[tokio::test]
+async fn client_errors_do_not_trip_the_breaker() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 400, OPENAI_ERROR_400).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(
+        &primary,
+        &secondary,
+        &resilience("retries = 0\nbreaker_failure_threshold = 1\nbreaker_cooldown_secs = 60"),
+    )
+    .await;
+
+    // A 400 means the primary is up and just disliked the request. If it counted
+    // as a failure, request 2 would skip the primary and succeed on the fallback.
+    for _ in 0..3 {
+        assert_eq!(
+            gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+            400
+        );
+    }
+    assert_eq!(upstream_calls(&primary).await, 3);
+    assert_eq!(upstream_calls(&secondary).await, 0);
+}
+
+#[tokio::test]
+async fn invalid_resilience_settings_stop_startup() {
+    let config = write_config(
+        "127.0.0.1:0",
+        "http://127.0.0.1:1",
+        "",
+        "\n[resilience]\nretries = 50\n",
+    );
+    let output = gateway_command(&config)
+        .output()
+        .await
+        .expect("run gateway binary");
+    let _ = std::fs::remove_file(&config);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("resilience.retries"),
+        "stderr was: {stderr}"
+    );
+}

@@ -8,6 +8,7 @@ pub mod model_access;
 pub mod pricing;
 pub mod rate_limit;
 pub mod redact;
+pub mod resilience;
 pub mod routing;
 pub mod usage_sqlite;
 
@@ -18,5 +19,6 @@ pub use model_access::ClientModelAllowlist;
 pub use pricing::{ConfigPricingTable, PriceEntry};
 pub use rate_limit::{ClientLimit, GovernorRateLimiter};
 pub use redact::{CustomPattern, RedactorError, RegexRedactor, BUILTIN_PATTERNS};
+pub use resilience::{ConsecutiveFailureBreaker, ExponentialBackoff};
 pub use routing::{FirstMatchRouting, RoutingRule, RuleRouting};
 pub use usage_sqlite::SqliteUsageStore;

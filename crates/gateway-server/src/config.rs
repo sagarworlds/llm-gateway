@@ -46,6 +46,9 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
     /// Absent = route by each provider's `models` list, in config order.
     pub routing: Option<RoutingConfig>,
+    /// Absent = no retries and no circuit breaker (providers are simply tried
+    /// in order). Present = on, with the defaults below.
+    pub resilience: Option<ResilienceConfig>,
     /// Absent (or `enabled = false`) = response caching disabled.
     pub cache: Option<CacheConfig>,
     /// Absent (or `enabled = false`) = PII redaction disabled.
@@ -53,6 +56,52 @@ pub struct Config {
     /// `"provider/model"` (globs allowed) → USD per 1M tokens.
     #[serde(default)]
     pub pricing: BTreeMap<String, PriceConfig>,
+}
+
+/// `[resilience]` section: retry and circuit-breaker behaviour.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResilienceConfig {
+    /// Extra attempts on the last-resort provider after a transient failure
+    /// (0 = none). Earlier providers fall back to the next one immediately.
+    #[serde(default = "default_retries")]
+    pub retries: u32,
+    /// First pause before a retry; later pauses double.
+    #[serde(default = "default_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
+    /// Longest pause, and the longest upstream `Retry-After` that is obeyed;
+    /// a request asking for more is not retried.
+    #[serde(default = "default_max_retry_wait_secs")]
+    pub max_retry_wait_secs: u64,
+    /// Consecutive failures that open a provider's circuit (0 = no breaker).
+    #[serde(default = "default_breaker_failure_threshold")]
+    pub breaker_failure_threshold: u32,
+    /// How long an open circuit refuses calls before one trial call.
+    #[serde(default = "default_breaker_cooldown_secs")]
+    pub breaker_cooldown_secs: u64,
+}
+
+/// Most retries that make sense inside one request's time budget.
+const MAX_RETRIES: u32 = 10;
+
+fn default_retries() -> u32 {
+    1
+}
+
+fn default_retry_backoff_ms() -> u64 {
+    200
+}
+
+fn default_max_retry_wait_secs() -> u64 {
+    5
+}
+
+fn default_breaker_failure_threshold() -> u32 {
+    5
+}
+
+fn default_breaker_cooldown_secs() -> u64 {
+    30
 }
 
 /// `[routing]` section.
@@ -333,6 +382,23 @@ pub struct ResolvedProvider {
     pub timeout: Duration,
 }
 
+/// Validated retry and circuit-breaker settings.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedResilience {
+    pub retries: u32,
+    pub retry_backoff: Duration,
+    pub max_retry_wait: Duration,
+    /// `None` when the breaker is switched off.
+    pub breaker: Option<ResolvedBreaker>,
+}
+
+/// Validated circuit-breaker settings.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedBreaker {
+    pub failure_threshold: u32,
+    pub cooldown: Duration,
+}
+
 /// A validated routing rule.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResolvedRoutingRule {
@@ -385,6 +451,8 @@ pub struct ResolvedConfig {
     pub providers: Vec<ResolvedProvider>,
     /// Empty when no `[routing]` section is configured.
     pub routing_rules: Vec<ResolvedRoutingRule>,
+    /// `None` when there is no `[resilience]` section.
+    pub resilience: Option<ResolvedResilience>,
     /// SQLite path, when metering is enabled.
     pub usage_sqlite_path: Option<String>,
     /// Admin API key, when the admin endpoint is enabled.
@@ -507,6 +575,15 @@ impl Config {
             log_format: self.server.log_format,
             clients,
             providers,
+            resilience: self.resilience.map(|r| ResolvedResilience {
+                retries: r.retries,
+                retry_backoff: Duration::from_millis(r.retry_backoff_ms),
+                max_retry_wait: Duration::from_secs(r.max_retry_wait_secs),
+                breaker: (r.breaker_failure_threshold > 0).then(|| ResolvedBreaker {
+                    failure_threshold: r.breaker_failure_threshold,
+                    cooldown: Duration::from_secs(r.breaker_cooldown_secs),
+                }),
+            }),
             routing_rules: self
                 .routing
                 .map(|r| {
@@ -628,7 +705,35 @@ impl Config {
             }
         }
         self.validate_routing()?;
+        self.validate_resilience()?;
         self.validate_metering()
+    }
+
+    fn validate_resilience(&self) -> Result<(), ConfigError> {
+        let Some(r) = &self.resilience else {
+            return Ok(());
+        };
+        let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+        if r.retries > MAX_RETRIES {
+            return invalid(format!(
+                "resilience.retries must be at most {MAX_RETRIES}, got {}",
+                r.retries
+            ));
+        }
+        if r.retries > 0 && r.retry_backoff_ms == 0 {
+            return invalid("resilience.retry_backoff_ms must be > 0 when retries are on".into());
+        }
+        if r.max_retry_wait_secs == 0 {
+            return invalid("resilience.max_retry_wait_secs must be > 0".into());
+        }
+        if r.breaker_failure_threshold > 0 && r.breaker_cooldown_secs == 0 {
+            return invalid(
+                "resilience.breaker_cooldown_secs must be > 0 when the breaker is on \
+                 (set breaker_failure_threshold = 0 to turn it off)"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// Every rule needs a model pattern and at least one known, distinct provider.
@@ -1332,6 +1437,65 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn resilience_is_off_unless_the_section_exists() {
+        assert!(parse_str(VALID).unwrap().resilience.is_none());
+    }
+
+    #[test]
+    fn resilience_defaults_when_the_section_is_empty() {
+        let cfg = parse_str(&format!("{VALID}\n[resilience]\n")).unwrap();
+        assert_eq!(
+            cfg.resilience,
+            Some(ResolvedResilience {
+                retries: 1,
+                retry_backoff: Duration::from_millis(200),
+                max_retry_wait: Duration::from_secs(5),
+                breaker: Some(ResolvedBreaker {
+                    failure_threshold: 5,
+                    cooldown: Duration::from_secs(30),
+                }),
+            })
+        );
+    }
+
+    #[test]
+    fn resilience_can_be_tuned_and_the_breaker_switched_off() {
+        let text = format!(
+            "{VALID}\n[resilience]\nretries = 3\nretry_backoff_ms = 50\nmax_retry_wait_secs = 2\n\
+             breaker_failure_threshold = 0\n"
+        );
+        let r = parse_str(&text).unwrap().resilience.unwrap();
+        assert_eq!(r.retries, 3);
+        assert_eq!(r.retry_backoff, Duration::from_millis(50));
+        assert_eq!(r.max_retry_wait, Duration::from_secs(2));
+        assert_eq!(r.breaker, None);
+    }
+
+    #[test]
+    fn rejects_unusable_resilience_settings() {
+        for (bad, expected) in [
+            ("retries = 11", "at most 10"),
+            ("retry_backoff_ms = 0", "retry_backoff_ms"),
+            ("max_retry_wait_secs = 0", "max_retry_wait_secs"),
+            ("breaker_cooldown_secs = 0", "breaker_cooldown_secs"),
+        ] {
+            let text = format!("{VALID}\n[resilience]\n{bad}\n");
+            match parse_str(&text) {
+                Err(ConfigError::Invalid(msg)) => assert!(msg.contains(expected), "{bad}: {msg}"),
+                other => panic!("expected Invalid for {bad}, got {other:?}"),
+            }
+        }
+        // With retries off, a zero backoff is meaningless but harmless.
+        let ok = format!("{VALID}\n[resilience]\nretries = 0\nretry_backoff_ms = 0\n");
+        assert!(parse_str(&ok).is_ok());
+        let unknown = format!("{VALID}\n[resilience]\nbogus = 1\n");
+        assert!(matches!(
+            parse_str(&unknown),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 
     #[test]
