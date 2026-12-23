@@ -7,6 +7,7 @@ use std::time::Instant;
 use futures::StreamExt;
 use serde_json::{json, Value};
 
+use crate::observe::GatewayObserver;
 use crate::pipeline::RequestContext;
 use crate::traits::{PricingTable, UsageSink};
 use crate::types::{ChatRequest, ChatStream, Usage, UsageRecord};
@@ -15,12 +16,24 @@ use crate::types::{ChatRequest, ChatStream, Usage, UsageRecord};
 pub struct UsageMeter {
     pricing: Arc<dyn PricingTable>,
     sink: Arc<dyn UsageSink>,
+    observer: Option<Arc<dyn GatewayObserver>>,
 }
 
 impl UsageMeter {
     /// Creates a meter from its pricing table and sink.
     pub fn new(pricing: Arc<dyn PricingTable>, sink: Arc<dyn UsageSink>) -> Self {
-        Self { pricing, sink }
+        Self {
+            pricing,
+            sink,
+            observer: None,
+        }
+    }
+
+    /// Also reports each recorded request to `observer` (for metrics), whether
+    /// or not the sink manages to store it.
+    pub fn with_observer(mut self, observer: Arc<dyn GatewayObserver>) -> Self {
+        self.observer = Some(observer);
+        self
     }
 
     /// Records one provider-served request's usage, priced from the table.
@@ -67,6 +80,9 @@ impl UsageMeter {
         cache_hit: bool,
         started: Instant,
     ) {
+        if let Some(observer) = &self.observer {
+            observer.usage_recorded(&ctx.client, provider, &usage, cost_usd, cache_hit);
+        }
         let record = UsageRecord {
             client: ctx.client.clone(),
             provider: provider.to_owned(),
@@ -418,5 +434,70 @@ mod tests {
         ));
         assert!(!wanted);
         assert_eq!(req.extra["stream_options"]["include_usage"], true);
+    }
+
+    /// (client, provider, prompt tokens, cost, cache hit) as heard by the observer.
+    type UsageEvent = (String, String, u32, f64, bool);
+
+    #[derive(Default)]
+    struct Heard(Mutex<Vec<UsageEvent>>);
+    impl GatewayObserver for Heard {
+        fn usage_recorded(
+            &self,
+            client: &ClientId,
+            provider: &str,
+            usage: &Usage,
+            cost_usd: f64,
+            cache_hit: bool,
+        ) {
+            self.0.lock().unwrap().push((
+                client.0.clone(),
+                provider.to_owned(),
+                usage.prompt_tokens,
+                cost_usd,
+                cache_hit,
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn the_observer_hears_priced_usage_and_free_cache_hits() {
+        let heard = Arc::new(Heard::default());
+        let sink = Arc::new(MemorySink::default());
+        let meter = UsageMeter::new(Arc::new(FlatPrice), sink).with_observer(heard.clone());
+
+        meter
+            .record(&ctx(), "p", "m", usage(), Instant::now())
+            .await;
+        meter
+            .record_cache_hit(&ctx(), "p", "m", usage(), Instant::now())
+            .await;
+
+        let events = heard.0.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            [
+                ("c".into(), "p".into(), 5, 7.0, false),
+                ("c".into(), "p".into(), 5, 0.0, true),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_observer_still_hears_usage_when_the_sink_fails() {
+        let heard = Arc::new(Heard::default());
+        let sink = Arc::new(MemorySink {
+            fail: true,
+            ..Default::default()
+        });
+        let meter = UsageMeter::new(Arc::new(FlatPrice), sink).with_observer(heard.clone());
+        meter
+            .record(&ctx(), "p", "m", usage(), Instant::now())
+            .await;
+        assert_eq!(
+            heard.0.lock().unwrap().len(),
+            1,
+            "metrics do not depend on the database"
+        );
     }
 }

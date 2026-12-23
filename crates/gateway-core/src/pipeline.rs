@@ -17,6 +17,7 @@ use crate::fallback::{final_error, open_stream};
 use crate::metering::{
     client_wants_usage, hide_usage, request_stream_usage, StreamCall, UsageMeter,
 };
+use crate::observe::{AttemptOutcome, CacheResult, GatewayObserver};
 use crate::redaction::RedactionStage;
 use crate::resilience::{ProviderHealth, RetryPolicy};
 use crate::traits::{Authenticator, Candidate, ModelPolicy, RateLimiter, Redactor, RoutingPolicy};
@@ -65,6 +66,8 @@ pub struct Gateway {
     health: Option<Arc<dyn ProviderHealth>>,
     /// `None` means a failed last-resort provider is not retried.
     retry: Option<Arc<dyn RetryPolicy>>,
+    /// `None` reports nothing (no metrics).
+    observer: Option<Arc<dyn GatewayObserver>>,
     /// `None` disables PII redaction.
     redaction: Option<RedactionStage>,
 }
@@ -81,6 +84,7 @@ impl Gateway {
             caching: None,
             health: None,
             retry: None,
+            observer: None,
             redaction: None,
         }
     }
@@ -110,6 +114,20 @@ impl Gateway {
     pub fn with_retry_policy(mut self, retry: Arc<dyn RetryPolicy>) -> Self {
         self.retry = Some(retry);
         self
+    }
+
+    /// Reports notable events (failed logins, cache results, provider calls,
+    /// usage) to `observer`, for metrics.
+    pub fn with_observer(mut self, observer: Arc<dyn GatewayObserver>) -> Self {
+        self.observer = Some(observer);
+        self
+    }
+
+    /// Tells the observer, if there is one, about an event.
+    fn observe(&self, event: impl FnOnce(&dyn GatewayObserver)) {
+        if let Some(observer) = &self.observer {
+            event(observer.as_ref());
+        }
     }
 
     /// Enables per-client rate limiting.
@@ -159,6 +177,7 @@ impl Gateway {
             Err(err) => {
                 // Logged here, where it is converted; no client identity exists yet.
                 tracing::warn!(request_id, error = %err, "authentication failed");
+                self.observe(|o| o.auth_failed());
                 return Err(err.into());
             }
         };
@@ -170,6 +189,7 @@ impl Gateway {
                     retry_after_ms = u64::try_from(err.retry_after.as_millis()).unwrap_or(u64::MAX),
                     "rate limit exceeded"
                 );
+                self.observe(|o| o.rate_limited(&client));
                 return Err(err.into());
             }
         }
@@ -218,27 +238,37 @@ impl Gateway {
         // Held while this request is the one fetching a response that others
         // asked for too; dropping it (any early return below) frees them.
         let mut flight = None;
-        if let (Some(caching), false) = (&self.caching, req.stream) {
-            match caching.lookup(ctx, req).await {
+        match (&self.caching, req.stream) {
+            (Some(caching), false) => match caching.lookup(ctx, req).await {
                 CacheLookup::Hit(resp) => {
-                    let resp = self.restore(resp, &map);
-                    if let (Some(meter), Some(usage)) = (&self.meter, resp.usage) {
-                        // Under the name the provider was asked for, so a hit
-                        // lands in the same usage row group as the miss did.
-                        let model = self.upstream_model_for(req, &resp.provider);
-                        meter
-                            .record_cache_hit(ctx, &resp.provider, &model, usage, started)
-                            .await;
-                    }
-                    return Ok(GatewayReply {
-                        provider: resp.provider.clone(),
-                        output: GatewayOutput::Complete(resp),
-                        cache: Some(CacheStatus::Hit),
-                    });
+                    return Ok(self
+                        .serve_cached(ctx, req, resp, &map, started, CacheResult::Hit)
+                        .await);
                 }
-                CacheLookup::Lead(lead) => flight = Some(lead),
-                CacheLookup::Miss(key) => store_key = key,
+                CacheLookup::Coalesced(resp) => {
+                    return Ok(self
+                        .serve_cached(ctx, req, resp, &map, started, CacheResult::Coalesced)
+                        .await);
+                }
+                CacheLookup::Lead(lead) => {
+                    flight = Some(lead);
+                    self.observe(|o| o.cache_result(&ctx.client, CacheResult::Miss));
+                }
+                CacheLookup::Miss(key) => {
+                    let result = if key.is_some() {
+                        CacheResult::Miss
+                    } else {
+                        CacheResult::Bypass
+                    };
+                    store_key = key;
+                    self.observe(|o| o.cache_result(&ctx.client, result));
+                }
+            },
+            // The cache is on but streams never use it.
+            (Some(_), true) => {
+                self.observe(|o| o.cache_result(&ctx.client, CacheResult::Bypass));
             }
+            (None, _) => {}
         }
 
         let candidates = self.router.candidates(req);
@@ -272,6 +302,34 @@ impl Gateway {
             provider,
             cache: self.caching.as_ref().map(|_| CacheStatus::Miss),
         })
+    }
+
+    /// Builds the reply for a request answered without calling a provider,
+    /// from a cache hit or from an identical request's fetch.
+    async fn serve_cached(
+        &self,
+        ctx: &RequestContext,
+        req: &ChatRequest,
+        resp: ChatResponse,
+        map: &RedactionMap,
+        started: Instant,
+        result: CacheResult,
+    ) -> GatewayReply {
+        let resp = self.restore(resp, map);
+        self.observe(|o| o.cache_result(&ctx.client, result));
+        if let (Some(meter), Some(usage)) = (&self.meter, resp.usage) {
+            // Under the name the provider was asked for, so a hit lands in the
+            // same usage row group as the miss did.
+            let model = self.upstream_model_for(req, &resp.provider);
+            meter
+                .record_cache_hit(ctx, &resp.provider, &model, usage, started)
+                .await;
+        }
+        GatewayReply {
+            provider: resp.provider.clone(),
+            output: GatewayOutput::Complete(resp),
+            cache: Some(CacheStatus::Hit),
+        }
     }
 
     /// Masks `req`, returning the masked request and its restore map. With no
@@ -348,14 +406,23 @@ impl Gateway {
                         provider = name,
                         "skipping provider: circuit open"
                     );
+                    self.observe(|o| o.provider_skipped(name));
                     continue;
                 }
             }
 
             let mut retries = 0;
             loop {
+                let attempt_started = Instant::now();
                 match attempt(candidate).await {
                     Ok(value) => {
+                        self.observe(|o| {
+                            o.provider_attempt(
+                                name,
+                                AttemptOutcome::Success,
+                                attempt_started.elapsed(),
+                            );
+                        });
                         if let Some(health) = &self.health {
                             health.record_success(name);
                         }
@@ -363,6 +430,14 @@ impl Gateway {
                     }
                     Err(err) => {
                         log_provider_failure(ctx, model, &err);
+                        self.observe(|o| {
+                            let outcome = if err.retryable {
+                                AttemptOutcome::Transient
+                            } else {
+                                AttemptOutcome::Rejected
+                            };
+                            o.provider_attempt(name, outcome, attempt_started.elapsed());
+                        });
                         if let Some(health) = &self.health {
                             // Only transient failures say the provider is
                             // unwell; a client error shows it is answering.
@@ -376,6 +451,7 @@ impl Gateway {
                             if let Some(retry) = &self.retry {
                                 if retry.backoff(retries, &err).await {
                                     retries += 1;
+                                    self.observe(|o| o.provider_retried(name));
                                     continue;
                                 }
                             }
@@ -1804,6 +1880,166 @@ mod tests {
             provider.calls.load(Ordering::SeqCst),
             3,
             "opted out: no coalescing"
+        );
+    }
+
+    // ---- observer events ----
+
+    /// Writes every event it hears as a short string.
+    #[derive(Default)]
+    struct Recorder {
+        events: Mutex<Vec<String>>,
+    }
+    impl Recorder {
+        fn push(&self, event: String) {
+            self.events.lock().unwrap().push(event);
+        }
+        fn events(&self) -> Vec<String> {
+            self.events.lock().unwrap().clone()
+        }
+        fn count(&self, event: &str) -> usize {
+            self.events().iter().filter(|e| e.as_str() == event).count()
+        }
+    }
+    impl GatewayObserver for Recorder {
+        fn auth_failed(&self) {
+            self.push("auth_failed".into());
+        }
+        fn rate_limited(&self, client: &ClientId) {
+            self.push(format!("rate_limited:{}", client.0));
+        }
+        fn cache_result(&self, _: &ClientId, result: CacheResult) {
+            self.push(format!("cache:{result:?}"));
+        }
+        fn provider_attempt(
+            &self,
+            provider: &str,
+            outcome: AttemptOutcome,
+            _: std::time::Duration,
+        ) {
+            self.push(format!("attempt:{provider}:{outcome:?}"));
+        }
+        fn provider_skipped(&self, provider: &str) {
+            self.push(format!("skipped:{provider}"));
+        }
+        fn provider_retried(&self, provider: &str) {
+            self.push(format!("retried:{provider}"));
+        }
+    }
+
+    #[test]
+    fn failed_logins_and_rate_limits_are_reported() {
+        let recorder = Arc::new(Recorder::default());
+        let gw = gateway(vec![])
+            .with_rate_limiter(Arc::new(Allowance(AtomicUsize::new(1))))
+            .with_observer(recorder.clone());
+
+        assert!(gw.authenticate("r", Some("bad")).is_err());
+        assert!(gw.authenticate("r", None).is_err());
+        assert!(gw.authenticate("r", Some("good")).is_ok());
+        assert!(
+            gw.authenticate("r", Some("good")).is_err(),
+            "over the limit"
+        );
+
+        assert_eq!(recorder.count("auth_failed"), 2);
+        assert_eq!(recorder.count("rate_limited:c1"), 1);
+    }
+
+    #[tokio::test]
+    async fn every_cache_outcome_is_reported() {
+        let recorder = Arc::new(Recorder::default());
+        let provider = Arc::new(CountingProvider::default());
+        let gw = cached_gateway(provider).with_observer(recorder.clone());
+        let mut ctx = gw.authenticate("r", Some("good")).unwrap();
+
+        gw.handle(&ctx, &request(false)).await.unwrap(); // miss
+        gw.handle(&ctx, &request(false)).await.unwrap(); // hit
+        gw.handle(&ctx, &request(true)).await.unwrap(); // streams never use the cache
+        ctx.cache_preference = CachePreference::Off;
+        gw.handle(&ctx, &request(false)).await.unwrap(); // opted out
+
+        let cache: Vec<_> = recorder
+            .events()
+            .into_iter()
+            .filter(|e| e.starts_with("cache:"))
+            .collect();
+        assert_eq!(
+            cache,
+            ["cache:Miss", "cache:Hit", "cache:Bypass", "cache:Bypass"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_coalesced_burst_reports_one_miss_and_the_rest_coalesced() {
+        let recorder = Arc::new(Recorder::default());
+        let gw = delayed_cached_gateway(Arc::new(CountingProvider::default()))
+            .with_observer(recorder.clone());
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+        let req = request(false);
+
+        futures::future::join_all((0..5).map(|_| gw.handle(&ctx, &req))).await;
+
+        assert_eq!(recorder.count("cache:Miss"), 1);
+        assert_eq!(recorder.count("cache:Coalesced"), 4);
+    }
+
+    #[tokio::test]
+    async fn no_cache_events_when_the_cache_is_off() {
+        let recorder = Arc::new(Recorder::default());
+        let gw =
+            gateway(vec![Arc::new(CountingProvider::default())]).with_observer(recorder.clone());
+        let ctx = gw.authenticate("r", Some("good")).unwrap();
+        gw.handle(&ctx, &request(false)).await.unwrap();
+        assert!(recorder.events().iter().all(|e| !e.starts_with("cache:")));
+    }
+
+    #[tokio::test]
+    async fn provider_calls_are_reported_with_their_outcome() {
+        let recorder = Arc::new(Recorder::default());
+        let gw = chain(vec![
+            Sequenced::new("flaky", vec![Err(true)]),
+            Sequenced::new("fine", vec![Ok(())]),
+        ])
+        .with_observer(recorder.clone());
+        call(&gw, false).await.unwrap();
+        assert_eq!(
+            recorder.events(),
+            ["attempt:flaky:Transient", "attempt:fine:Success"]
+        );
+
+        let recorder = Arc::new(Recorder::default());
+        let gw =
+            chain(vec![Sequenced::new("strict", vec![Err(false)])]).with_observer(recorder.clone());
+        assert!(call(&gw, false).await.is_err());
+        assert_eq!(recorder.events(), ["attempt:strict:Rejected"]);
+    }
+
+    #[tokio::test]
+    async fn skips_and_retries_are_reported() {
+        let recorder = Arc::new(Recorder::default());
+        let health = Arc::new(FakeHealth {
+            down: vec!["down"],
+            ..Default::default()
+        });
+        let gw = chain(vec![
+            Sequenced::new("down", vec![Ok(())]),
+            Sequenced::new("last", vec![Err(true), Ok(())]),
+        ])
+        .with_provider_health(health)
+        .with_retry_policy(Retries::new(1))
+        .with_observer(recorder.clone());
+
+        call(&gw, false).await.unwrap();
+
+        assert_eq!(
+            recorder.events(),
+            [
+                "skipped:down",
+                "attempt:last:Transient",
+                "retried:last",
+                "attempt:last:Success",
+            ]
         );
     }
 }
