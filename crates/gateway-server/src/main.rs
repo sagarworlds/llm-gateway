@@ -23,7 +23,8 @@ use gateway_providers::{
 };
 use gateway_server::config::{self, LogFormat, ProviderKind, ResolvedCapacity, ResolvedConfig};
 use gateway_server::{
-    AdminState, HttpSettings, MetricsState, ModelCatalog, PrometheusMetrics, RouterParts,
+    AdminState, HttpSettings, MetricsState, ModelCatalog, PrometheusMetrics, Readiness,
+    ReadinessCheck, RouterParts,
 };
 use tracing_subscriber::EnvFilter;
 
@@ -54,7 +55,9 @@ async fn run() -> Result<(), String> {
         admin,
         usage_writer,
         metrics,
+        readiness_checks,
     } = build_gateway(&config).await?;
+    let readiness = Readiness::new(readiness_checks);
     let settings = HttpSettings {
         max_body_bytes: config.max_body_bytes,
         request_timeout: config.request_timeout,
@@ -73,6 +76,7 @@ async fn run() -> Result<(), String> {
         settings,
         catalog,
         metrics,
+        readiness: readiness.clone(),
     });
 
     let listener = tokio::net::TcpListener::bind(&config.listen)
@@ -80,7 +84,7 @@ async fn run() -> Result<(), String> {
         .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
     tracing::info!(listen = %config.listen, config = %path.display(), "gateway started");
 
-    let served = serve_until_shutdown(listener, app, config.shutdown_timeout).await;
+    let served = serve_until_shutdown(listener, app, config.shutdown_timeout, readiness).await;
 
     // Requests have finished (or been cut off): write out any queued usage
     // before exiting, so a clean shutdown loses no records.
@@ -115,6 +119,7 @@ async fn serve_until_shutdown(
     listener: tokio::net::TcpListener,
     app: axum::Router,
     grace: Duration,
+    readiness: Readiness,
 ) -> Result<(), String> {
     let (signalled_tx, mut drain_rx) = tokio::sync::watch::channel(false);
     let mut grace_rx = signalled_tx.subscribe();
@@ -124,6 +129,9 @@ async fn serve_until_shutdown(
             grace_secs = grace.as_secs(),
             "shutdown signal received; draining in-flight requests"
         );
+        // Report not-ready first, so probes arriving on kept-alive connections
+        // steer traffic away while in-flight requests finish.
+        readiness.begin_shutdown();
         // Nobody listening just means the server already stopped.
         let _ = signalled_tx.send(true);
     });
@@ -236,6 +244,22 @@ struct Built {
     /// Queued usage that must be written out on shutdown.
     usage_writer: Option<Arc<BufferedUsageSink>>,
     metrics: Option<MetricsState>,
+    /// What `/ready` consults besides the shutdown flag.
+    readiness_checks: Vec<Arc<dyn ReadinessCheck>>,
+}
+
+/// Readiness check for the usage database: can it take a write right now?
+struct UsageDatabaseCheck(Arc<SqliteUsageStore>);
+
+#[async_trait::async_trait]
+impl ReadinessCheck for UsageDatabaseCheck {
+    fn name(&self) -> &str {
+        "usage_database"
+    }
+
+    async fn check(&self) -> Result<(), String> {
+        self.0.ping().await.map_err(|e| e.to_string())
+    }
 }
 
 /// Wires config into concrete stages.
@@ -396,6 +420,7 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<Built, String> {
 
     let mut admin = None;
     let mut usage_writer = None;
+    let mut readiness_checks: Vec<Arc<dyn ReadinessCheck>> = Vec::new();
     if let Some(db_path) = &config.usage_sqlite_path {
         let store = Arc::new(
             SqliteUsageStore::connect(Path::new(db_path))
@@ -413,6 +438,8 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<Built, String> {
                 })
                 .collect(),
         );
+
+        readiness_checks.push(Arc::new(UsageDatabaseCheck(store.clone())));
 
         // Writes go through a background queue (so requests never wait for the
         // database) unless the buffer is set to 0; reports flush it first so
@@ -477,5 +504,6 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<Built, String> {
         admin,
         usage_writer,
         metrics,
+        readiness_checks,
     })
 }

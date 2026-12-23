@@ -64,7 +64,7 @@ pub async fn request_context(mut req: Request, next: Next) -> Response {
     }
     let status = response.status().as_u16();
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    if path == "/health" || path == "/metrics" {
+    if matches!(path.as_str(), "/health" | "/ready" | "/metrics") {
         // Probes and scrapers poll constantly; keep them out of the normal log.
         tracing::debug!(parent: &span, %method, %path, status, latency_ms, "request completed");
     } else {

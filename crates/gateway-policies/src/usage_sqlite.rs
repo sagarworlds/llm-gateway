@@ -106,6 +106,20 @@ impl UsageSink for SqliteUsageStore {
 }
 
 impl SqliteUsageStore {
+    /// Checks that the database can currently be written: takes and releases
+    /// the write lock, which fails on a read-only, full or locked-up database.
+    /// Cheap enough for a readiness probe.
+    ///
+    /// # Errors
+    /// Returns [`UsageError`] describing what is wrong.
+    pub async fn ping(&self) -> Result<(), UsageError> {
+        use sqlx::Executor;
+        let mut conn = self.pool.acquire().await.map_err(storage)?;
+        conn.execute("BEGIN IMMEDIATE").await.map_err(storage)?;
+        conn.execute("ROLLBACK").await.map_err(storage)?;
+        Ok(())
+    }
+
     /// Deletes records older than `cutoff`, returning how many were removed.
     ///
     /// # Errors
@@ -305,6 +319,15 @@ mod tests {
             0,
             "idempotent"
         );
+    }
+
+    #[tokio::test]
+    async fn ping_succeeds_on_a_healthy_database_and_leaves_it_usable() {
+        let store = SqliteUsageStore::in_memory().await.unwrap();
+        store.ping().await.unwrap();
+        store.ping().await.unwrap();
+        // The write lock was released: normal writes still work.
+        store.record(record("a", "m", 1, 1, 100)).await.unwrap();
     }
 
     #[tokio::test]

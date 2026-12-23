@@ -4239,3 +4239,99 @@ async fn a_metrics_key_shared_with_a_client_stops_startup() {
         "stderr was: {stderr}"
     );
 }
+
+// ---- Observability: readiness --------------------------------------------------------
+
+#[tokio::test]
+async fn ready_needs_no_key_and_reports_each_check() {
+    let upstream = MockServer::start().await;
+    let gw =
+        start_with_providers_and_usage(&[openai_provider("openai", &upstream, "\"gpt-*\"")], "")
+            .await;
+
+    // No credentials: load balancers and orchestrators cannot send any.
+    let resp = gw
+        .http
+        .get(format!("{}/ready", gw.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({ "status": "ready", "checks": { "usage_database": "ok" } })
+    );
+}
+
+#[tokio::test]
+async fn ready_without_a_database_has_nothing_to_check() {
+    let upstream = MockServer::start().await;
+    let gw = start_gateway(&upstream).await;
+
+    let resp = gw
+        .http
+        .get(format!("{}/ready", gw.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body, serde_json::json!({ "status": "ready", "checks": {} }));
+}
+
+#[tokio::test]
+async fn probes_stay_out_of_the_info_log_but_appear_in_metrics() {
+    let upstream = MockServer::start().await;
+    let gw = spawn_captured(
+        |listen| {
+            format!(
+                "{}{}{METRICS_SECTION}",
+                gateway_header(listen),
+                openai_provider("openai", &upstream, "\"gpt-*\"")
+            )
+        },
+        "info",
+    )
+    .await;
+
+    let client = reqwest::Client::new();
+    for _ in 0..3 {
+        client
+            .get(format!("{}/ready", gw.base))
+            .send()
+            .await
+            .unwrap();
+        client
+            .get(format!("{}/health", gw.base))
+            .send()
+            .await
+            .unwrap();
+    }
+    let t = client
+        .get(format!("{}/metrics", gw.base))
+        .bearer_auth(METRICS_KEY)
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert_eq!(
+        metric(
+            &t,
+            "gateway_http_requests_total{method=\"GET\",route=\"/ready\",status=\"200\"}"
+        ),
+        Some(3.0)
+    );
+
+    let logs = gw.kill().await;
+    assert!(
+        !logs.contains("/ready"),
+        "readiness probes were access-logged:\n{logs}"
+    );
+    assert!(
+        !logs.contains("/health"),
+        "health probes were access-logged:\n{logs}"
+    );
+}

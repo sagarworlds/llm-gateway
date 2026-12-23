@@ -21,6 +21,7 @@ use crate::api_error::ApiError;
 use crate::catalog::{list_json, ModelCatalog};
 use crate::metrics::MetricsState;
 use crate::middleware::{enforce_timeout, request_context, HttpSettings, RequestId};
+use crate::readiness::Readiness;
 use crate::sse::{response_to_json, to_sse_events, SseOptions};
 
 /// Request header (`on|off`) overriding the cache policy; also the response
@@ -43,6 +44,7 @@ pub fn router(parts: RouterParts) -> Router {
         settings,
         catalog,
         metrics,
+        readiness,
     } = parts;
     let mut app = Router::new()
         .route("/health", get(health))
@@ -56,6 +58,7 @@ pub fn router(parts: RouterParts) -> Router {
     if let Some(admin) = admin {
         app = app.merge(crate::admin::routes(admin));
     }
+    app = app.merge(crate::readiness::routes(readiness));
     if let Some(metrics) = &metrics {
         app = app.merge(crate::metrics::routes(metrics.clone()));
     }
@@ -83,6 +86,8 @@ pub struct RouterParts {
     pub catalog: ModelCatalog,
     /// `/metrics` and HTTP metrics exist only when this is `Some`.
     pub metrics: Option<MetricsState>,
+    /// Backs `GET /ready`.
+    pub readiness: Readiness,
 }
 
 /// State of the chat route.
