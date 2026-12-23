@@ -3687,3 +3687,184 @@ async fn setting_both_cache_bounds_stops_startup_with_a_clear_message() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("not both"), "stderr was: {stderr}");
 }
+
+// ---- Reliability: background usage writes and retention --------------------------------
+
+/// A gateway config with metering on `db`, plus `usage_extra` lines in `[usage]`.
+fn metered_config(
+    listen: &str,
+    upstream: &MockServer,
+    db: &std::path::Path,
+    usage_extra: &str,
+) -> String {
+    format!(
+        "{}{}\n[usage]\nsqlite_path = \"{}\"\n{usage_extra}\n\n[admin]\napi_key_env = \"GW_TEST_ADMIN_KEY\"\n",
+        gateway_header(listen),
+        openai_provider("openai", upstream, "\"gpt-*\""),
+        db.display()
+    )
+}
+
+fn temp_db() -> (std::path::PathBuf, Vec<PathBuf>) {
+    let db = std::env::temp_dir().join(format!("gw-e2e-{}.db", uuid::Uuid::new_v4()));
+    let files = ["", "-wal", "-shm"]
+        .iter()
+        .map(|suffix| PathBuf::from(format!("{}{suffix}", db.display())))
+        .collect();
+    (db, files)
+}
+
+async fn admin_request_count(base: &str) -> u64 {
+    let body: Value = reqwest::Client::new()
+        .get(format!("{base}/admin/usage"))
+        .bearer_auth(ADMIN_KEY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["totals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["requests"].as_u64().unwrap())
+        .sum()
+}
+
+#[tokio::test]
+async fn queued_usage_is_written_out_on_graceful_shutdown() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let (db, cleanup) = temp_db();
+
+    // First run: record some requests, then stop the gateway straight away.
+    let first = spawn_captured(|listen| metered_config(listen, &upstream, &db, ""), "info").await;
+    let http = reqwest::Client::new();
+    for _ in 0..5 {
+        let resp = http
+            .post(format!("{}/v1/chat/completions", first.base))
+            .bearer_auth(GATEWAY_KEY)
+            .json(&chat_body(false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    first.sigterm();
+    let (exit, logs) = first.finish(Duration::from_secs(10)).await;
+    assert!(exit.success(), "{exit:?}");
+    assert!(logs.contains("usage writer closed"), "{logs}");
+
+    // Second run on the same database: every request from the first run is there.
+    let second = spawn_captured(|listen| metered_config(listen, &upstream, &db, ""), "warn").await;
+    assert_eq!(admin_request_count(&second.base).await, 5);
+
+    drop(second);
+    for file in cleanup {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[tokio::test]
+async fn reports_include_requests_made_a_moment_ago_with_buffered_writes() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let (db, cleanup) = temp_db();
+    let gw = spawn_captured(|listen| metered_config(listen, &upstream, &db, ""), "warn").await;
+    let http = reqwest::Client::new();
+
+    // Each request is followed at once by a report: the report must already
+    // include it, even though the write happens in the background.
+    for expected in 1..=6u64 {
+        let resp = http
+            .post(format!("{}/v1/chat/completions", gw.base))
+            .bearer_auth(GATEWAY_KEY)
+            .json(&chat_body(false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(admin_request_count(&gw.base).await, expected);
+    }
+
+    drop(gw);
+    for file in cleanup {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[tokio::test]
+async fn usage_can_still_be_written_synchronously() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let (db, cleanup) = temp_db();
+    let gw = spawn_captured(
+        |listen| metered_config(listen, &upstream, &db, "write_buffer = 0"),
+        "warn",
+    )
+    .await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", gw.base))
+        .bearer_auth(GATEWAY_KEY)
+        .json(&chat_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(admin_request_count(&gw.base).await, 1);
+
+    drop(gw);
+    for file in cleanup {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[tokio::test]
+async fn the_retention_task_runs_at_startup() {
+    let upstream = MockServer::start().await;
+    let (db, cleanup) = temp_db();
+    let gw = spawn_captured(
+        |listen| metered_config(listen, &upstream, &db, "retention_days = 30"),
+        "debug",
+    )
+    .await;
+    // The pruner's first pass is immediate; give it a moment, then read the log.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let logs = gw.kill().await;
+
+    assert!(
+        logs.contains("usage retention: nothing to delete"),
+        "{logs}"
+    );
+    for file in cleanup {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[tokio::test]
+async fn invalid_usage_settings_stop_startup() {
+    for (bad, expected) in [
+        ("retention_days = 0", "retention_days"),
+        ("write_buffer = 99999999", "write_buffer"),
+    ] {
+        let (db, _) = temp_db();
+        let upstream_url = "http://127.0.0.1:1";
+        let config = write_config(
+            "127.0.0.1:0",
+            upstream_url,
+            "",
+            &format!("\n[usage]\nsqlite_path = \"{}\"\n{bad}\n", db.display()),
+        );
+        let output = gateway_command(&config)
+            .output()
+            .await
+            .expect("run gateway binary");
+        let _ = std::fs::remove_file(&config);
+
+        assert!(!output.status.success(), "{bad}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "stderr was: {stderr}");
+    }
+}

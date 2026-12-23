@@ -10,6 +10,7 @@ pub mod rate_limit;
 pub mod redact;
 pub mod resilience;
 pub mod routing;
+pub mod usage_buffer;
 pub mod usage_sqlite;
 
 pub use auth::StaticKeyAuthenticator;
@@ -21,4 +22,5 @@ pub use rate_limit::{ClientLimit, GovernorRateLimiter};
 pub use redact::{CustomPattern, RedactorError, RegexRedactor, BUILTIN_PATTERNS};
 pub use resilience::{ConsecutiveFailureBreaker, ExponentialBackoff};
 pub use routing::{FirstMatchRouting, RoutingRule, RuleRouting};
-pub use usage_sqlite::SqliteUsageStore;
+pub use usage_buffer::{BufferedUsageSink, FlushBeforeRead};
+pub use usage_sqlite::{spawn_retention_pruner, SqliteUsageStore};

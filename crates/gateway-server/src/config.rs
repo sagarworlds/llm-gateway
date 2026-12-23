@@ -240,7 +240,26 @@ fn default_ttl_secs() -> u64 {
 #[serde(deny_unknown_fields)]
 pub struct UsageConfig {
     pub sqlite_path: String,
+    /// How many usage records may wait to be written (they are stored in the
+    /// background so requests never wait for the database). 0 = write each
+    /// record before the response is sent.
+    #[serde(default = "default_write_buffer")]
+    pub write_buffer: usize,
+    /// Delete usage older than this many days (checked hourly). Absent = keep
+    /// everything.
+    pub retention_days: Option<u64>,
 }
+
+/// Default queue size for background usage writes.
+fn default_write_buffer() -> usize {
+    10_000
+}
+
+/// Largest accepted `usage.write_buffer`.
+const MAX_WRITE_BUFFER: usize = 1_000_000;
+
+/// Largest accepted `usage.retention_days` (100 years).
+const MAX_RETENTION_DAYS: u64 = 36_500;
 
 /// `[admin]` section. A separate key from the client keys: usage reports
 /// cover every client, so no client key may read them.
@@ -466,6 +485,10 @@ pub struct ResolvedConfig {
     pub resilience: Option<ResolvedResilience>,
     /// SQLite path, when metering is enabled.
     pub usage_sqlite_path: Option<String>,
+    /// Queue size for background usage writes (0 = synchronous writes).
+    pub usage_write_buffer: usize,
+    /// How long usage is kept; `None` keeps it forever.
+    pub usage_retention: Option<Duration>,
     /// Admin API key, when the admin endpoint is enabled.
     pub admin_api_key: Option<String>,
     pub pricing: Vec<ResolvedPrice>,
@@ -607,7 +630,16 @@ impl Config {
                         .collect()
                 })
                 .unwrap_or_default(),
-            usage_sqlite_path: self.usage.map(|u| u.sqlite_path),
+            usage_sqlite_path: self.usage.as_ref().map(|u| u.sqlite_path.clone()),
+            usage_write_buffer: self
+                .usage
+                .as_ref()
+                .map_or_else(default_write_buffer, |u| u.write_buffer),
+            usage_retention: self
+                .usage
+                .as_ref()
+                .and_then(|u| u.retention_days)
+                .map(|days| Duration::from_secs(days * 24 * 60 * 60)),
             admin_api_key,
             pricing,
             redaction: self
@@ -804,6 +836,18 @@ impl Config {
         if let Some(usage) = &self.usage {
             if usage.sqlite_path.trim().is_empty() {
                 return invalid("usage.sqlite_path must not be empty".into());
+            }
+            if usage.write_buffer > MAX_WRITE_BUFFER {
+                return invalid(format!(
+                    "usage.write_buffer must be at most {MAX_WRITE_BUFFER} (0 writes synchronously)"
+                ));
+            }
+            if let Some(days) = usage.retention_days {
+                if days == 0 || days > MAX_RETENTION_DAYS {
+                    return invalid(format!(
+                        "usage.retention_days must be between 1 and {MAX_RETENTION_DAYS}"
+                    ));
+                }
             }
         }
         if let Some(cache) = &self.cache {
@@ -1030,6 +1074,42 @@ mod tests {
         match var {
             "GW_ADMIN_KEY" => Some("admin-secret".into()),
             other => env(other),
+        }
+    }
+
+    #[test]
+    fn usage_write_buffer_and_retention_settings() {
+        let defaults = parse(&format!("{VALID}{METERED}"), "t", &env_with_admin).unwrap();
+        assert_eq!(defaults.usage_write_buffer, 10_000);
+        assert_eq!(defaults.usage_retention, None);
+
+        let tuned = METERED.replace(
+            "sqlite_path = \"gateway.db\"",
+            "sqlite_path = \"gateway.db\"\nwrite_buffer = 0\nretention_days = 90",
+        );
+        let cfg = parse(&format!("{VALID}{tuned}"), "t", &env_with_admin).unwrap();
+        assert_eq!(cfg.usage_write_buffer, 0);
+        assert_eq!(
+            cfg.usage_retention,
+            Some(Duration::from_secs(90 * 24 * 60 * 60))
+        );
+
+        for bad in [
+            "retention_days = 0",
+            "retention_days = 99999",
+            "write_buffer = 5000000",
+        ] {
+            let text = METERED.replace(
+                "sqlite_path = \"gateway.db\"",
+                &format!("sqlite_path = \"gateway.db\"\n{bad}"),
+            );
+            assert!(
+                matches!(
+                    parse(&format!("{VALID}{text}"), "t", &env_with_admin),
+                    Err(ConfigError::Invalid(_))
+                ),
+                "{bad}"
+            );
         }
     }
 

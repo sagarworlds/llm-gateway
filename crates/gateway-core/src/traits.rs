@@ -111,6 +111,18 @@ pub trait UsageSink: Send + Sync {
     /// # Errors
     /// Returns [`UsageError`] if the record could not be stored.
     async fn record(&self, rec: UsageRecord) -> Result<(), UsageError>;
+
+    /// Stores several records. The default stores them one by one; a sink
+    /// that can write them together (a single transaction) should override it.
+    ///
+    /// # Errors
+    /// Returns [`UsageError`] if the records could not be stored.
+    async fn record_batch(&self, recs: Vec<UsageRecord>) -> Result<(), UsageError> {
+        for rec in recs {
+            self.record(rec).await?;
+        }
+        Ok(())
+    }
 }
 
 /// Reports aggregated usage (read side). Split from [`UsageSink`] so a sink
