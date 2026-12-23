@@ -1,4 +1,4 @@
-//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter), Phase 3 (response cache) and Phase 4 (rate limiter) Phase 5 (PII redaction) and Phase 6 (more providers, fallback) and Phase 7 (hardening).
+//! End-to-end tests for Phase 1 (pass-through proxy) and Phase 2 (usage meter), Phase 3 (response cache) and Phase 4 (rate limiter) Phase 5 (PII redaction) and Phase 6 (more providers, fallback) Phase 7 (hardening) and observability.
 //!
 //! Each test starts the real `gateway-server` binary (so config loading and
 //! the composition root are exercised) against a wiremock "OpenAI" upstream.
@@ -19,6 +19,7 @@ const UPSTREAM_KEY: &str = "sk-upstream-test";
 const ADMIN_KEY: &str = "admin-test-key";
 const OTHER_KEY: &str = "gw-other-key";
 const ANTHROPIC_KEY: &str = "sk-anthropic-test";
+const METRICS_KEY: &str = "metrics-test-key";
 
 const COMPLETION: &str = include_str!("fixtures/chat_completion.json");
 const STREAM: &str = include_str!("fixtures/chat_stream.sse");
@@ -91,6 +92,7 @@ fn gateway_command(config: &PathBuf) -> Command {
         .env("GW_TEST_ADMIN_KEY", ADMIN_KEY)
         .env("GW_TEST_KEY_OTHER", OTHER_KEY)
         .env("GW_TEST_ANTHROPIC_KEY", ANTHROPIC_KEY)
+        .env("GW_TEST_METRICS_KEY", METRICS_KEY)
         .env("RUST_LOG", "warn")
         .kill_on_drop(true)
         .stdin(Stdio::null());
@@ -3867,4 +3869,373 @@ async fn invalid_usage_settings_stop_startup() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains(expected), "stderr was: {stderr}");
     }
+}
+
+// ---- Observability: Prometheus metrics -----------------------------------------------
+
+const METRICS_SECTION: &str = "\n[metrics]\napi_key_env = \"GW_TEST_METRICS_KEY\"\n";
+
+async fn scrape(gw: &TestGateway, key: Option<&str>) -> reqwest::Response {
+    let mut req = gw.http.get(format!("{}/metrics", gw.base));
+    if let Some(key) = key {
+        req = req.bearer_auth(key);
+    }
+    req.send().await.expect("gateway reachable")
+}
+
+async fn metrics_text(gw: &TestGateway) -> String {
+    let resp = scrape(gw, Some(METRICS_KEY)).await;
+    assert_eq!(resp.status(), 200);
+    resp.text().await.unwrap()
+}
+
+/// The value of the sample whose series (name plus labels) is exactly `series`.
+fn metric(text: &str, series: &str) -> Option<f64> {
+    text.lines()
+        .find(|l| l.starts_with(series) && l[series.len()..].starts_with(' '))
+        .and_then(|l| l.rsplit(' ').next())
+        .and_then(|v| v.parse().ok())
+}
+
+#[tokio::test]
+async fn metrics_need_the_configured_key() {
+    let upstream = MockServer::start().await;
+    let gw = single_provider_gateway(&upstream, METRICS_SECTION).await;
+
+    // No key, a wrong key, and a client's gateway key are all refused.
+    for key in [None, Some("wrong"), Some(GATEWAY_KEY)] {
+        let resp = scrape(&gw, key).await;
+        assert_eq!(resp.status(), 401, "key = {key:?}");
+    }
+    let ok = scrape(&gw, Some(METRICS_KEY)).await;
+    assert_eq!(ok.status(), 200);
+    assert_eq!(
+        ok.headers()["content-type"],
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+}
+
+#[tokio::test]
+async fn there_is_no_metrics_endpoint_unless_configured() {
+    let upstream = MockServer::start().await;
+    let gw = start_gateway(&upstream).await;
+    assert_eq!(scrape(&gw, Some(METRICS_KEY)).await.status(), 404);
+}
+
+#[tokio::test]
+async fn without_a_key_the_endpoint_is_open_and_the_startup_log_warns() {
+    let upstream = MockServer::start().await;
+    let gw = spawn_captured(
+        |listen| {
+            format!(
+                "{}{}\n[metrics]\n",
+                gateway_header(listen),
+                openai_provider("openai", &upstream, "\"gpt-*\"")
+            )
+        },
+        "warn",
+    )
+    .await;
+
+    let resp = reqwest::Client::new()
+        .get(format!("{}/metrics", gw.base))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+
+    let logs = gw.kill().await;
+    assert!(
+        logs.contains("/metrics endpoint has no api_key_env"),
+        "{logs}"
+    );
+}
+
+#[tokio::test]
+async fn traffic_shows_up_in_http_cache_provider_and_usage_series() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_with_providers_and_usage(
+        &[openai_provider("secondary", &upstream, "\"gpt-*\"")],
+        &format!("{CACHE_CONFIG}{METRICS_SECTION}"),
+    )
+    .await;
+
+    // One miss, one hit, one bad key, one unknown model.
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), deterministic_body(false))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), deterministic_body(false))
+            .await
+            .status(),
+        200
+    );
+    assert_eq!(gw.chat(Some("wrong"), chat_body(false)).await.status(), 401);
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body_for("mystery"))
+            .await
+            .status(),
+        404
+    );
+
+    let t = metrics_text(&gw).await;
+    let chat = |status: &str| {
+        format!("gateway_http_requests_total{{method=\"POST\",route=\"/v1/chat/completions\",status=\"{status}\"}}")
+    };
+    assert_eq!(metric(&t, &chat("200")), Some(2.0));
+    assert_eq!(metric(&t, &chat("401")), Some(1.0));
+    assert_eq!(metric(&t, &chat("404")), Some(1.0));
+    assert_eq!(
+        metric(
+            &t,
+            "gateway_http_request_duration_seconds_count{route=\"/v1/chat/completions\"}"
+        ),
+        Some(4.0)
+    );
+    assert_eq!(metric(&t, "gateway_auth_failures_total"), Some(1.0));
+
+    let cache = |result: &str| {
+        format!("gateway_cache_requests_total{{client=\"test-client\",result=\"{result}\"}}")
+    };
+    assert_eq!(metric(&t, &cache("miss")), Some(1.0));
+    assert_eq!(metric(&t, &cache("hit")), Some(1.0));
+    assert_eq!(
+        metric(&t, &cache("bypass")),
+        Some(1.0),
+        "the uncacheable unknown-model request"
+    );
+
+    // Only the miss called the provider.
+    assert_eq!(
+        metric(
+            &t,
+            "gateway_provider_attempts_total{outcome=\"success\",provider=\"secondary\"}"
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        metric(
+            &t,
+            "gateway_provider_attempt_duration_seconds_count{provider=\"secondary\"}"
+        ),
+        Some(1.0)
+    );
+
+    // Tokens count for the hit too (it served them); only the real call costs money.
+    let tokens = |direction: &str| {
+        format!("gateway_tokens_total{{client=\"test-client\",direction=\"{direction}\",provider=\"secondary\"}}")
+    };
+    assert_eq!(metric(&t, &tokens("prompt")), Some(18.0));
+    assert_eq!(metric(&t, &tokens("completion")), Some(14.0));
+    let cost = metric(
+        &t,
+        "gateway_cost_usd_total{client=\"test-client\",provider=\"secondary\"}",
+    )
+    .unwrap();
+    assert!((cost - 23e-6).abs() < 1e-12, "cost was {cost}");
+
+    assert_eq!(metric(&t, "gateway_usage_records_dropped_total"), Some(0.0));
+    assert!(metric(&t, "gateway_uptime_seconds").is_some());
+}
+
+#[tokio::test]
+async fn counters_only_go_up_between_scrapes() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = single_provider_gateway(&upstream, METRICS_SECTION).await;
+    let series = "gateway_http_requests_total{method=\"POST\",route=\"/v1/chat/completions\",status=\"200\"}";
+
+    let mut last = 0.0;
+    for _ in 0..3 {
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+        let now = metric(&metrics_text(&gw).await, series).unwrap();
+        assert!(now > last, "{now} should exceed {last}");
+        last = now;
+    }
+}
+
+#[tokio::test]
+async fn unknown_urls_cannot_create_new_series() {
+    let upstream = MockServer::start().await;
+    let gw = single_provider_gateway(&upstream, METRICS_SECTION).await;
+
+    for path in [
+        "/nope",
+        "/a/b/c",
+        "/v1/chat/completions/extra",
+        "/wp-admin/x.php",
+    ] {
+        gw.http
+            .get(format!("{}{path}", gw.base))
+            .send()
+            .await
+            .unwrap();
+    }
+
+    let t = metrics_text(&gw).await;
+    assert_eq!(
+        metric(
+            &t,
+            "gateway_http_requests_total{method=\"GET\",route=\"unmatched\",status=\"404\"}"
+        ),
+        Some(4.0)
+    );
+    for probed in ["nope", "wp-admin", "extra"] {
+        assert!(
+            !t.contains(probed),
+            "raw path `{probed}` leaked into a label"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rate_limiting_and_failed_provider_calls_are_counted() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_gateway_full(
+        &upstream,
+        "rate_limit = { requests_per_minute = 1, burst = 2 }",
+        METRICS_SECTION,
+        vec![],
+    )
+    .await;
+
+    for _ in 0..2 {
+        assert_eq!(
+            gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+            200
+        );
+    }
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        429
+    );
+
+    let t = metrics_text(&gw).await;
+    assert_eq!(
+        metric(&t, "gateway_rate_limited_total{client=\"test-client\"}"),
+        Some(1.0)
+    );
+    assert_eq!(
+        metric(&t, "gateway_http_requests_total{method=\"POST\",route=\"/v1/chat/completions\",status=\"429\"}"),
+        Some(1.0)
+    );
+}
+
+#[tokio::test]
+async fn retries_failures_skips_and_open_circuits_are_visible() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(
+        &primary,
+        &secondary,
+        &format!("{}{METRICS_SECTION}", resilience(QUICK_BREAKER)),
+    )
+    .await;
+
+    // Two failures open the primary's circuit; the third request skips it.
+    for _ in 0..3 {
+        assert_eq!(
+            gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+            200
+        );
+    }
+
+    let t = metrics_text(&gw).await;
+    assert_eq!(
+        metric(
+            &t,
+            "gateway_provider_attempts_total{outcome=\"transient\",provider=\"primary\"}"
+        ),
+        Some(2.0)
+    );
+    assert_eq!(
+        metric(
+            &t,
+            "gateway_provider_attempts_total{outcome=\"success\",provider=\"secondary\"}"
+        ),
+        Some(3.0)
+    );
+    assert_eq!(
+        metric(&t, "gateway_provider_skipped_total{provider=\"primary\"}"),
+        Some(1.0)
+    );
+    assert_eq!(
+        metric(&t, "gateway_provider_circuit_open{provider=\"primary\"}"),
+        Some(1.0)
+    );
+    assert_eq!(
+        metric(&t, "gateway_provider_circuit_open{provider=\"secondary\"}"),
+        Some(0.0)
+    );
+}
+
+#[tokio::test]
+async fn provider_retries_are_counted() {
+    let upstream = MockServer::start().await;
+    mock_sequence(
+        &upstream,
+        status_response(503, ERROR_503),
+        1,
+        status_response(200, COMPLETION),
+    )
+    .await;
+    let gw = single_provider_gateway(
+        &upstream,
+        &format!("{}{METRICS_SECTION}", resilience("retries = 1")),
+    )
+    .await;
+
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        200
+    );
+
+    let t = metrics_text(&gw).await;
+    assert_eq!(
+        metric(&t, "gateway_provider_retries_total{provider=\"openai\"}"),
+        Some(1.0)
+    );
+    assert_eq!(
+        metric(
+            &t,
+            "gateway_provider_attempts_total{outcome=\"transient\",provider=\"openai\"}"
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        metric(
+            &t,
+            "gateway_provider_attempts_total{outcome=\"success\",provider=\"openai\"}"
+        ),
+        Some(1.0)
+    );
+}
+
+#[tokio::test]
+async fn a_metrics_key_shared_with_a_client_stops_startup() {
+    let config = write_config(
+        "127.0.0.1:0",
+        "http://127.0.0.1:1",
+        "",
+        "\n[metrics]\napi_key_env = \"GW_TEST_KEY\"\n",
+    );
+    let output = gateway_command(&config)
+        .output()
+        .await
+        .expect("run gateway binary");
+    let _ = std::fs::remove_file(&config);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("[metrics]") && stderr.contains("differ"),
+        "stderr was: {stderr}"
+    );
 }

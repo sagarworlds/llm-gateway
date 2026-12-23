@@ -19,6 +19,7 @@ use serde_json::json;
 use crate::admin::AdminState;
 use crate::api_error::ApiError;
 use crate::catalog::{list_json, ModelCatalog};
+use crate::metrics::MetricsState;
 use crate::middleware::{enforce_timeout, request_context, HttpSettings, RequestId};
 use crate::sse::{response_to_json, to_sse_events, SseOptions};
 
@@ -35,12 +36,14 @@ const PROVIDER_HEADER: HeaderName = HeaderName::from_static("x-gateway-provider"
 ///
 /// Every route gets a request id, a logging span and an access-log line, and
 /// is subject to the overall request timeout (`settings`).
-pub fn router(
-    gateway: Arc<Gateway>,
-    admin: Option<AdminState>,
-    settings: HttpSettings,
-    catalog: ModelCatalog,
-) -> Router {
+pub fn router(parts: RouterParts) -> Router {
+    let RouterParts {
+        gateway,
+        admin,
+        settings,
+        catalog,
+        metrics,
+    } = parts;
     let mut app = Router::new()
         .route("/health", get(health))
         .route("/v1/chat/completions", post(chat_completions))
@@ -53,10 +56,33 @@ pub fn router(
     if let Some(admin) = admin {
         app = app.merge(crate::admin::routes(admin));
     }
+    if let Some(metrics) = &metrics {
+        app = app.merge(crate::metrics::routes(metrics.clone()));
+    }
     // Layers added last are outermost: the request context wraps the timeout,
     // so even timed-out requests carry an id and are logged.
-    app.layer(middleware::from_fn_with_state(settings, enforce_timeout))
-        .layer(middleware::from_fn(request_context))
+    let mut app = app
+        .layer(middleware::from_fn_with_state(settings, enforce_timeout))
+        .layer(middleware::from_fn(request_context));
+    if let Some(metrics) = metrics {
+        // Outermost of all, so it sees the final status of every request.
+        app = app.layer(middleware::from_fn_with_state(
+            metrics.metrics,
+            crate::metrics::http_metrics,
+        ));
+    }
+    app
+}
+
+/// Everything [`router`] needs to build the application.
+pub struct RouterParts {
+    pub gateway: Arc<Gateway>,
+    /// `/admin/*` exists only when this is `Some`.
+    pub admin: Option<AdminState>,
+    pub settings: HttpSettings,
+    pub catalog: ModelCatalog,
+    /// `/metrics` and HTTP metrics exist only when this is `Some`.
+    pub metrics: Option<MetricsState>,
 }
 
 /// State of the chat route.

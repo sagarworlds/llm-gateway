@@ -22,7 +22,9 @@ use gateway_providers::{
     OpenAiSettings,
 };
 use gateway_server::config::{self, LogFormat, ProviderKind, ResolvedCapacity, ResolvedConfig};
-use gateway_server::{AdminState, HttpSettings, ModelCatalog};
+use gateway_server::{
+    AdminState, HttpSettings, MetricsState, ModelCatalog, PrometheusMetrics, RouterParts,
+};
 use tracing_subscriber::EnvFilter;
 
 /// Connect timeout for upstream connections; per-call timeouts are per provider.
@@ -47,7 +49,12 @@ async fn run() -> Result<(), String> {
     // errors above go to stderr as plain text.
     init_logging(config.log_format);
 
-    let (gateway, admin, usage_writer) = build_gateway(&config).await?;
+    let Built {
+        gateway,
+        admin,
+        usage_writer,
+        metrics,
+    } = build_gateway(&config).await?;
     let settings = HttpSettings {
         max_body_bytes: config.max_body_bytes,
         request_timeout: config.request_timeout,
@@ -60,7 +67,13 @@ async fn run() -> Result<(), String> {
             .map(|p| (p.name.as_str(), p.models.as_slice())),
         config.routing_rules.iter().map(|r| r.model.as_str()),
     );
-    let app = gateway_server::router(Arc::new(gateway), admin, settings, catalog);
+    let app = gateway_server::router(RouterParts {
+        gateway: Arc::new(gateway),
+        admin,
+        settings,
+        catalog,
+        metrics,
+    });
 
     let listener = tokio::net::TcpListener::bind(&config.listen)
         .await
@@ -216,11 +229,24 @@ fn build_provider(
     })
 }
 
-/// Wires config into concrete stages. Returns the admin API state too when
-/// the admin endpoint is configured.
-async fn build_gateway(
-    config: &ResolvedConfig,
-) -> Result<(Gateway, Option<AdminState>, Option<Arc<BufferedUsageSink>>), String> {
+/// The composed gateway and the optional pieces that sit around it.
+struct Built {
+    gateway: Gateway,
+    admin: Option<AdminState>,
+    /// Queued usage that must be written out on shutdown.
+    usage_writer: Option<Arc<BufferedUsageSink>>,
+    metrics: Option<MetricsState>,
+}
+
+/// Wires config into concrete stages.
+async fn build_gateway(config: &ResolvedConfig) -> Result<Built, String> {
+    let metrics = config
+        .metrics
+        .as_ref()
+        .map(|_| PrometheusMetrics::new().map(Arc::new))
+        .transpose()
+        .map_err(|e| format!("cannot set up metrics: {e}"))?;
+
     let http = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
@@ -285,6 +311,9 @@ async fn build_gateway(
         .collect();
 
     let mut gateway = Gateway::new(Arc::new(StaticKeyAuthenticator::new(keys)), routing);
+    if let Some(metrics) = &metrics {
+        gateway = gateway.with_observer(metrics.clone());
+    }
 
     let limits: Vec<(String, ClientLimit)> = config
         .clients
@@ -311,10 +340,21 @@ async fn build_gateway(
             )));
         }
         if let Some(breaker) = &resilience.breaker {
-            gateway = gateway.with_provider_health(Arc::new(ConsecutiveFailureBreaker::new(
+            let breaker = Arc::new(ConsecutiveFailureBreaker::new(
                 breaker.failure_threshold,
                 breaker.cooldown,
-            )));
+            ));
+            gateway = gateway.with_provider_health(breaker.clone());
+            if let Some(metrics) = &metrics {
+                let providers: Vec<String> =
+                    config.providers.iter().map(|p| p.name.clone()).collect();
+                metrics.set_circuit_source(Box::new(move || {
+                    providers
+                        .iter()
+                        .map(|name| (name.clone(), breaker.is_open(name)))
+                        .collect()
+                }));
+            }
         }
     }
 
@@ -386,7 +426,15 @@ async fn build_gateway(
             } else {
                 (store.clone(), store.clone())
             };
-        gateway = gateway.with_usage_meter(Arc::new(UsageMeter::new(Arc::new(pricing), sink)));
+        let mut meter = UsageMeter::new(Arc::new(pricing), sink);
+        if let Some(metrics) = &metrics {
+            meter = meter.with_observer(metrics.clone());
+            if let Some(writer) = &usage_writer {
+                let writer = writer.clone();
+                metrics.set_usage_dropped_source(Box::new(move || writer.dropped()));
+            }
+        }
+        gateway = gateway.with_usage_meter(Arc::new(meter));
 
         if let Some(retention) = config.usage_retention {
             spawn_retention_pruner(store.clone(), retention);
@@ -402,5 +450,32 @@ async fn build_gateway(
             });
         }
     }
-    Ok((gateway, admin, usage_writer))
+
+    let metrics = match (metrics, &config.metrics) {
+        (Some(metrics), Some(settings)) => {
+            if settings.api_key.is_none() {
+                tracing::warn!(
+                    "the /metrics endpoint has no api_key_env and is open to anyone who can reach \
+                     the gateway; it reveals per-client traffic and spend"
+                );
+            }
+            Some(MetricsState {
+                metrics,
+                auth: settings.api_key.as_ref().map(|key| {
+                    Arc::new(StaticKeyAuthenticator::new(vec![(
+                        key.clone(),
+                        ClientId("metrics".into()),
+                    )])) as Arc<dyn gateway_core::Authenticator>
+                }),
+            })
+        }
+        _ => None,
+    };
+
+    Ok(Built {
+        gateway,
+        admin,
+        usage_writer,
+        metrics,
+    })
 }

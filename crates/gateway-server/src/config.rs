@@ -44,6 +44,8 @@ pub struct Config {
     pub usage: Option<UsageConfig>,
     /// Credentials for `/admin/*`; requires `[usage]`.
     pub admin: Option<AdminConfig>,
+    /// Absent (or `enabled = false`) = no `/metrics` endpoint.
+    pub metrics: Option<MetricsConfig>,
     /// Absent = route by each provider's `models` list, in config order.
     pub routing: Option<RoutingConfig>,
     /// Absent = no retries and no circuit breaker (providers are simply tried
@@ -56,6 +58,17 @@ pub struct Config {
     /// `"provider/model"` (globs allowed) → USD per 1M tokens.
     #[serde(default)]
     pub pricing: BTreeMap<String, PriceConfig>,
+}
+
+/// `[metrics]` section: the Prometheus `/metrics` endpoint.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricsConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Environment variable holding a bearer token Prometheus must present.
+    /// Without it the endpoint is open: protect it by network instead.
+    pub api_key_env: Option<String>,
 }
 
 /// `[resilience]` section: retry and circuit-breaker behaviour.
@@ -403,6 +416,13 @@ pub struct ResolvedProvider {
     pub timeout: Duration,
 }
 
+/// Validated `/metrics` settings.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedMetrics {
+    /// The bearer token scrapers must present; `None` leaves the endpoint open.
+    pub api_key: Option<String>,
+}
+
 /// Validated retry and circuit-breaker settings.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResolvedResilience {
@@ -483,6 +503,8 @@ pub struct ResolvedConfig {
     pub routing_rules: Vec<ResolvedRoutingRule>,
     /// `None` when there is no `[resilience]` section.
     pub resilience: Option<ResolvedResilience>,
+    /// `None` when `/metrics` is not enabled.
+    pub metrics: Option<ResolvedMetrics>,
     /// SQLite path, when metering is enabled.
     pub usage_sqlite_path: Option<String>,
     /// Queue size for background usage writes (0 = synchronous writes).
@@ -590,6 +612,28 @@ impl Config {
             }
         }
 
+        let metrics = match self.metrics.filter(|m| m.enabled) {
+            Some(m) => {
+                let api_key = m
+                    .api_key_env
+                    .as_deref()
+                    .map(|var| require_env(env, var, "[metrics]"))
+                    .transpose()?;
+                // The metrics reveal every client's traffic and spend, so no
+                // client key may double as the metrics key.
+                if api_key
+                    .as_ref()
+                    .is_some_and(|key| clients.iter().any(|c| &c.api_key == key))
+                {
+                    return Err(ConfigError::Invalid(
+                        "the [metrics] API key must differ from every client key".into(),
+                    ));
+                }
+                Some(ResolvedMetrics { api_key })
+            }
+            None => None,
+        };
+
         let pricing = self
             .pricing
             .into_iter()
@@ -609,6 +653,7 @@ impl Config {
             log_format: self.server.log_format,
             clients,
             providers,
+            metrics,
             resilience: self.resilience.map(|r| ResolvedResilience {
                 retries: r.retries,
                 retry_backoff: Duration::from_millis(r.retry_backoff_ms),
@@ -1552,6 +1597,48 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn metrics_are_off_unless_enabled() {
+        assert!(parse_str(VALID).unwrap().metrics.is_none());
+        let off = parse_str(&format!("{VALID}\n[metrics]\nenabled = false\n")).unwrap();
+        assert!(off.metrics.is_none());
+    }
+
+    #[test]
+    fn metrics_can_be_open_or_protected_by_a_key() {
+        let open = parse_str(&format!("{VALID}\n[metrics]\n")).unwrap();
+        assert_eq!(open.metrics, Some(ResolvedMetrics { api_key: None }));
+
+        let env_metrics = |var: &str| match var {
+            "GW_METRICS_KEY" => Some("scrape-secret".to_owned()),
+            other => env(other),
+        };
+        let text = format!("{VALID}\n[metrics]\napi_key_env = \"GW_METRICS_KEY\"\n");
+        let keyed = parse(&text, "t", &env_metrics).unwrap();
+        assert_eq!(
+            keyed.metrics,
+            Some(ResolvedMetrics {
+                api_key: Some("scrape-secret".into())
+            })
+        );
+
+        // A missing variable and a key shared with a client are both refused.
+        assert!(matches!(
+            parse_str(&text),
+            Err(ConfigError::MissingEnv { var, .. }) if var == "GW_METRICS_KEY"
+        ));
+        let shared = format!("{VALID}\n[metrics]\napi_key_env = \"GW_KEY_APP\"\n");
+        match parse_str(&shared) {
+            Err(ConfigError::Invalid(msg)) => assert!(msg.contains("differ"), "{msg}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
+        let unknown = format!("{VALID}\n[metrics]\nbogus = 1\n");
+        assert!(matches!(
+            parse_str(&unknown),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 
     #[test]
