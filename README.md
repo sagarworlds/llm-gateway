@@ -18,6 +18,7 @@ Written in Rust. One static binary, one TOML config file, three providers
 - [Configuration](#configuration)
 - [Features](#features)
   - [Providers, routing and fallback](#providers-routing-and-fallback)
+  - [Reliability](#reliability)
   - [Model aliases and access](#model-aliases-and-access)
   - [PII redaction](#pii-redaction)
   - [Response cache](#response-cache)
@@ -65,6 +66,10 @@ translates to and from each provider's native API, streaming included.
   same provider as a fallback.
 - `GET /v1/models`, filtered to what the calling client may use.
 - Per-client model allowlists (`allowed_models`).
+- Reliability: retry with backoff (honouring `Retry-After`) and a per-provider
+  circuit breaker (opt in with `[resilience]`), cache single-flight so a burst
+  of identical requests costs one provider call, an optional memory-bounded
+  cache, and usage written in the background with optional retention.
 - Per-client gateway API keys; upstream keys never leave the server.
 - Per-client rate limiting (token bucket; `429` with `Retry-After`).
 - PII redaction before the upstream call and restoration in the response,
@@ -159,6 +164,7 @@ commented starting point is in [`config.example.toml`](config.example.toml).
 | `[[clients]]` | Applications allowed to call the gateway, with optional rate limit | yes, at least one |
 | `[[providers]]` | Upstream providers and the models they serve | yes, at least one |
 | `[routing]` | Model-to-provider rules with fallback order | no |
+| `[resilience]` | Retries and the provider circuit breaker | no (off when absent) |
 | `[cache]` | Response cache | no (off when absent) |
 | `[redaction]` | PII redaction | no (off when absent) |
 | `[usage]` | SQLite usage metering | no (off when absent) |
@@ -196,10 +202,13 @@ commented starting point is in [`config.example.toml`](config.example.toml).
 | `models` | required | Globs of model names this provider serves, e.g. `["gpt-*"]`. |
 | `timeout_secs` | `60` | Bounds one provider call (and the wait for stream headers). |
 
-`[cache]`: `enabled` (`true`), `max_entries` (`10000`), `ttl_secs` (`3600`, at most 10 years = `315360000`),
-`only_deterministic` (`true`). `[redaction]`: `enabled` (`true`), `patterns`
-(all built-ins), `custom`. `[usage]`: `sqlite_path`. `[admin]`: `api_key_env`.
-Details are in the feature sections below.
+`[cache]`: `enabled` (`true`), `max_entries` (`10000`) or `max_bytes` (not
+both), `ttl_secs` (`3600`, at most 10 years = `315360000`), `only_deterministic`
+(`true`). `[redaction]`: `enabled` (`true`), `patterns` (all built-ins),
+`custom`. `[usage]`: `sqlite_path`, `write_buffer` (`10000`), `retention_days`.
+`[admin]`: `api_key_env`. `[resilience]`: `retries` (`1`), `retry_backoff_ms`
+(`200`), `max_retry_wait_secs` (`5`), `breaker_failure_threshold` (`5`),
+`breaker_cooldown_secs` (`30`). Details are in the feature sections below.
 
 ## Features
 
@@ -276,6 +285,55 @@ many concurrent requests can share one connection.
   tool calls in a reply cannot be represented and would otherwise be lost.
 - `response_format` is passed to OpenAI-kind providers only; Anthropic and
   Ollama do not receive it.
+
+### Reliability
+
+Add a `[resilience]` section to turn on retries and the circuit breaker. Without
+it, providers are simply tried in order, as before.
+
+```toml
+[resilience]
+retries = 1                      # extra attempts on the last-resort provider (0 = none)
+retry_backoff_ms = 200           # first pause; later pauses double, with jitter
+max_retry_wait_secs = 5          # longest pause, and longest Retry-After obeyed
+breaker_failure_threshold = 5    # consecutive failures that open a circuit (0 = no breaker)
+breaker_cooldown_secs = 30       # how long an open circuit refuses calls
+```
+
+**Retries.** After a transient failure (timeout, connection error, `429`,
+`5xx`) the *last* provider in the chain is retried, pausing `retry_backoff_ms`,
+then twice that, and so on. If the provider sent a `Retry-After` header (whole
+seconds) it is obeyed instead, unless it asks for more than
+`max_retry_wait_secs`, in which case the request gives up at once rather than
+stall. Earlier providers are not retried: with a fallback available, moving on
+beats hammering a failing provider. Rejections (`4xx`) are never retried. For
+streams, retries happen only while the stream cannot start. Retries count
+against `request_timeout_secs`.
+
+**Circuit breaker.** After `breaker_failure_threshold` consecutive transient
+failures a provider's circuit opens and it is skipped for
+`breaker_cooldown_secs` **while another provider is available**, so a dead
+primary no longer costs every request its full timeout. After the cooldown one
+trial request is sent; success closes the circuit, failure reopens it. The last
+provider in the chain is always tried even if its circuit is open, so the
+breaker can never turn into a total outage. A client error (`4xx`) shows the
+provider is answering and does not count as a failure. Breaker state lives in
+memory, per process.
+
+**Cache single-flight.** When the cache is enabled, identical cacheable requests
+that arrive while one is already being fetched wait for that fetch instead of
+each calling the provider, so a burst of N identical requests costs one provider
+call. The waiters are served like cache hits (and reported as `hit`). If the
+fetch fails or its request is cancelled, the waiters fetch for themselves.
+
+**Usage writes.** Usage records are queued and written to SQLite in batches by a
+background task, so requests no longer wait for the database. Reports
+(`/admin/usage`) wait for the queue first, so they always include every request
+accepted before the report was asked for, and graceful shutdown writes out what
+is queued. The queue holds `write_buffer` records (default 10000); if it ever
+fills, further records are dropped with a warning rather than slowing requests.
+Set `write_buffer = 0` to write each record before responding. `retention_days`
+deletes older usage once at startup and then hourly.
 
 ### Model aliases and access
 
@@ -387,6 +445,13 @@ non-cacheable requests are reported as `miss`. Failed upstream calls are never
 cached. Cache hits are recorded in usage with `cache_hit = true` and cost 0
 (token counts are those of the cached response).
 
+The cache is bounded by `max_entries` (the default, 10000 responses) or, to keep
+memory predictable whatever the answers' size, by `max_bytes` (approximate
+size: response text plus a fixed allowance per entry). Set one, not both. A
+response bigger than the whole `max_bytes` budget is simply not kept.
+Identical requests arriving together share one provider call; see
+[Reliability](#reliability).
+
 ### Rate limiting
 
 Give a client a `rate_limit` to throttle it:
@@ -415,7 +480,9 @@ come from `[pricing]` in USD per 1M tokens, keyed by `provider/model` globs
 a warning is logged). For streaming requests the gateway asks the upstream for
 usage and reads it from the final chunk; if your client did not ask for usage,
 that chunk is not forwarded to it. A failure to record usage is logged at
-`warn` and never fails the request.
+`warn` and never fails the request. Records are written in the background; see
+[Reliability](#reliability) for the queue, retention and what a clean shutdown
+guarantees.
 
 ```toml
 [usage]
@@ -518,8 +585,9 @@ after that. `/health` is logged only at `debug`, so probes do not fill the log.
 On `SIGTERM` or Ctrl-C the gateway stops accepting connections and lets
 in-flight requests, streams included, finish. After `shutdown_timeout_secs`
 whatever is still running is dropped and the process exits, so a stuck request
-cannot block a deploy. Set your orchestrator's termination grace period a
-little above that value.
+cannot block a deploy. Queued usage records are written out before the process
+exits. Set your orchestrator's termination grace period a little above that
+value.
 
 ### Docker
 
@@ -557,8 +625,9 @@ included in the image at `/etc/gateway/config.example.toml`.
   values appear in them only as placeholders.
 - **Redaction limits.** See [PII redaction](#pii-redaction): detection is
   pattern based and covers message content only.
-- **Single-process state.** The rate limiter and cache live in memory, so
-  they reset on restart and are not shared between instances.
+- **Single-process state.** The rate limiter, cache and circuit breaker live in
+  memory, so they reset on restart and are not shared between instances. Usage
+  still queued when the process is killed abruptly (not a clean shutdown) is lost.
 
 ## Architecture
 
