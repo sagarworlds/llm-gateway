@@ -3229,3 +3229,642 @@ async fn models_is_an_empty_list_when_every_name_is_a_glob() {
         json!({ "object": "list", "data": [] })
     );
 }
+
+// ---- Reliability: retry and circuit breaker ------------------------------------------
+
+/// `[resilience]` with fast, deterministic settings for tests.
+fn resilience(extra: &str) -> String {
+    format!("\n[resilience]\nretry_backoff_ms = 10\n{extra}\n")
+}
+
+fn status_response(status: u16, body: &str) -> ResponseTemplate {
+    ResponseTemplate::new(status).set_body_raw(body.as_bytes().to_vec(), "application/json")
+}
+
+/// Answers the first `times` requests with `first`, then every later one with `then`.
+async fn mock_sequence(
+    server: &MockServer,
+    first: ResponseTemplate,
+    times: u64,
+    then: ResponseTemplate,
+) {
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(first)
+        .up_to_n_times(times)
+        .mount(server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(then)
+        .mount(server)
+        .await;
+}
+
+async fn single_provider_gateway(upstream: &MockServer, tail: &str) -> TestGateway {
+    start_with_providers(&[openai_provider("openai", upstream, "\"gpt-*\"")], tail).await
+}
+
+#[tokio::test]
+async fn a_lone_provider_is_retried_after_a_transient_failure() {
+    let upstream = MockServer::start().await;
+    mock_sequence(
+        &upstream,
+        status_response(503, ERROR_503),
+        1,
+        status_response(200, COMPLETION),
+    )
+    .await;
+    let gw = single_provider_gateway(&upstream, &resilience("retries = 1")).await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(upstream_calls(&upstream).await, 2);
+}
+
+#[tokio::test]
+async fn without_a_resilience_section_nothing_is_retried() {
+    let upstream = MockServer::start().await;
+    mock_sequence(
+        &upstream,
+        status_response(503, ERROR_503),
+        1,
+        status_response(200, COMPLETION),
+    )
+    .await;
+    let gw = single_provider_gateway(&upstream, "").await;
+
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        502
+    );
+    assert_eq!(upstream_calls(&upstream).await, 1);
+}
+
+#[tokio::test]
+async fn the_upstream_retry_after_is_honoured() {
+    let upstream = MockServer::start().await;
+    mock_sequence(
+        &upstream,
+        status_response(429, ERROR_503).insert_header("retry-after", "1"),
+        1,
+        status_response(200, COMPLETION),
+    )
+    .await;
+    let gw = single_provider_gateway(&upstream, &resilience("retries = 1")).await;
+
+    let started = std::time::Instant::now();
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(upstream_calls(&upstream).await, 2);
+    // It waited as long as the provider asked (the 10 ms backoff alone would not).
+    assert!(
+        elapsed >= Duration::from_millis(950),
+        "waited only {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_after_beyond_the_cap_is_not_waited_for() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(
+        &upstream,
+        status_response(429, ERROR_503).insert_header("retry-after", "30"),
+    )
+    .await;
+    let gw = single_provider_gateway(
+        &upstream,
+        &resilience("retries = 3\nmax_retry_wait_secs = 2"),
+    )
+    .await;
+
+    let started = std::time::Instant::now();
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+
+    assert_eq!(resp.status(), 502);
+    assert_eq!(upstream_calls(&upstream).await, 1, "not retried");
+    assert!(
+        started.elapsed() < Duration::from_millis(1500),
+        "gave up at once"
+    );
+}
+
+#[tokio::test]
+async fn retries_stop_at_the_configured_limit() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, status_response(503, ERROR_503)).await;
+    let gw = single_provider_gateway(&upstream, &resilience("retries = 2")).await;
+
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        502
+    );
+    assert_eq!(
+        upstream_calls(&upstream).await,
+        3,
+        "one try plus two retries"
+    );
+}
+
+#[tokio::test]
+async fn falling_back_comes_before_retrying() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(&primary, &secondary, &resilience("retries = 3")).await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(provider_header(&resp).as_deref(), Some("secondary"));
+    assert_eq!(
+        upstream_calls(&primary).await,
+        1,
+        "no retry while a fallback exists"
+    );
+    assert_eq!(upstream_calls(&secondary).await, 1);
+}
+
+#[tokio::test]
+async fn rejections_are_never_retried() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, status_response(400, OPENAI_ERROR_400)).await;
+    let gw = single_provider_gateway(&upstream, &resilience("retries = 3")).await;
+
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        400
+    );
+    assert_eq!(upstream_calls(&upstream).await, 1);
+}
+
+#[tokio::test]
+async fn streams_are_retried_until_they_can_start() {
+    let upstream = MockServer::start().await;
+    mock_sequence(
+        &upstream,
+        status_response(503, ERROR_503),
+        1,
+        sse_response(STREAM),
+    )
+    .await;
+    let gw = single_provider_gateway(&upstream, &resilience("retries = 1")).await;
+
+    let resp = gw.chat(Some(GATEWAY_KEY), chat_body(true)).await;
+
+    assert_eq!(resp.status(), 200);
+    assert_eq!(sse_text(&resp.text().await.unwrap()), "Hello there");
+    assert_eq!(upstream_calls(&upstream).await, 2);
+}
+
+/// A breaker that opens after two failures and probes again after one second.
+const QUICK_BREAKER: &str = "retries = 0\nbreaker_failure_threshold = 2\nbreaker_cooldown_secs = 1";
+
+#[tokio::test]
+async fn a_failing_primary_is_skipped_until_its_cooldown_ends() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 503, ERROR_503).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(&primary, &secondary, &resilience(QUICK_BREAKER)).await;
+
+    // Two failures open the circuit; every request is still answered by the fallback.
+    for _ in 0..2 {
+        assert_eq!(
+            gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+            200
+        );
+    }
+    assert_eq!(upstream_calls(&primary).await, 2);
+
+    // Open: the primary is not contacted at all.
+    for _ in 0..3 {
+        let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+        assert_eq!(provider_header(&resp).as_deref(), Some("secondary"));
+    }
+    assert_eq!(upstream_calls(&primary).await, 2, "skipped while open");
+
+    // After the cooldown one trial request goes to the primary; it fails again,
+    // so the circuit reopens and the primary is left alone once more.
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert_eq!(
+        gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+        200
+    );
+    assert_eq!(upstream_calls(&primary).await, 3, "exactly one trial");
+    gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+    assert_eq!(upstream_calls(&primary).await, 3, "reopened");
+}
+
+#[tokio::test]
+async fn a_recovered_primary_takes_traffic_again() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_sequence(
+        &primary,
+        status_response(503, ERROR_503),
+        2,
+        status_response(200, COMPLETION),
+    )
+    .await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(&primary, &secondary, &resilience(QUICK_BREAKER)).await;
+
+    for _ in 0..3 {
+        let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+        assert_eq!(provider_header(&resp).as_deref(), Some("secondary"));
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+
+    // The trial succeeds, the circuit closes, and the primary is preferred again.
+    for _ in 0..2 {
+        let resp = gw.chat(Some(GATEWAY_KEY), chat_body(false)).await;
+        assert_eq!(provider_header(&resp).as_deref(), Some("primary"));
+    }
+}
+
+#[tokio::test]
+async fn the_only_provider_is_never_blocked_by_its_own_circuit() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, status_response(503, ERROR_503)).await;
+    let gw = single_provider_gateway(
+        &upstream,
+        &resilience("retries = 0\nbreaker_failure_threshold = 1\nbreaker_cooldown_secs = 60"),
+    )
+    .await;
+
+    for _ in 0..4 {
+        assert_eq!(
+            gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+            502
+        );
+    }
+    // Fail open: nothing else to use, so every request still reaches it.
+    assert_eq!(upstream_calls(&upstream).await, 4);
+}
+
+#[tokio::test]
+async fn client_errors_do_not_trip_the_breaker() {
+    let primary = MockServer::start().await;
+    let secondary = MockServer::start().await;
+    mock_openai_status(&primary, 400, OPENAI_ERROR_400).await;
+    mock_openai_status(&secondary, 200, COMPLETION).await;
+    let gw = fallback_gateway(
+        &primary,
+        &secondary,
+        &resilience("retries = 0\nbreaker_failure_threshold = 1\nbreaker_cooldown_secs = 60"),
+    )
+    .await;
+
+    // A 400 means the primary is up and just disliked the request. If it counted
+    // as a failure, request 2 would skip the primary and succeed on the fallback.
+    for _ in 0..3 {
+        assert_eq!(
+            gw.chat(Some(GATEWAY_KEY), chat_body(false)).await.status(),
+            400
+        );
+    }
+    assert_eq!(upstream_calls(&primary).await, 3);
+    assert_eq!(upstream_calls(&secondary).await, 0);
+}
+
+#[tokio::test]
+async fn invalid_resilience_settings_stop_startup() {
+    let config = write_config(
+        "127.0.0.1:0",
+        "http://127.0.0.1:1",
+        "",
+        "\n[resilience]\nretries = 50\n",
+    );
+    let output = gateway_command(&config)
+        .output()
+        .await
+        .expect("run gateway binary");
+    let _ = std::fs::remove_file(&config);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("resilience.retries"),
+        "stderr was: {stderr}"
+    );
+}
+
+// ---- Reliability: single-flight caching ---------------------------------------------
+
+#[tokio::test]
+async fn a_burst_of_identical_requests_costs_one_provider_call() {
+    let upstream = MockServer::start().await;
+    // Slow enough that all eight requests are in flight at once.
+    mock_upstream_chat(
+        &upstream,
+        json_response(COMPLETION).set_delay(Duration::from_millis(600)),
+    )
+    .await;
+    let gw = cached_gateway(&upstream).await;
+
+    let responses = futures::future::join_all(
+        (0..8).map(|_| gw.chat(Some(GATEWAY_KEY), deterministic_body(false))),
+    )
+    .await;
+
+    assert_eq!(
+        upstream_calls(&upstream).await,
+        1,
+        "one fetch for eight requests"
+    );
+    let mut hits = 0;
+    for resp in responses {
+        assert_eq!(resp.status(), 200);
+        if cache_header(&resp).as_deref() == Some("hit") {
+            hits += 1;
+        }
+        let body: Value = resp.json().await.unwrap();
+        assert_eq!(
+            body["choices"][0]["message"]["content"],
+            "Hello! How can I help?"
+        );
+    }
+    assert_eq!(
+        hits, 7,
+        "everyone but the leader was served from its result"
+    );
+}
+
+#[tokio::test]
+async fn coalesced_requests_are_metered_as_cache_hits_with_their_own_pii_restored() {
+    let upstream = MockServer::start().await;
+    mock_metered_upstream(&upstream).await;
+    let gw = start_metered_gateway_with(&upstream, CACHE_CONFIG).await;
+
+    let responses = futures::future::join_all(
+        (0..4).map(|_| gw.chat(Some(GATEWAY_KEY), deterministic_body(false))),
+    )
+    .await;
+    for resp in responses {
+        assert_eq!(resp.status(), 200);
+        resp.text().await.unwrap();
+    }
+
+    let rows = totals(&gw, "").await;
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["requests"], 4);
+    // Whether a request waited or arrived later, only one went to the provider.
+    assert_eq!(rows[0]["cache_hits"], 3);
+    assert_eq!(upstream_calls(&upstream).await, 1);
+}
+
+#[tokio::test]
+async fn failed_fetches_are_not_cached_and_do_not_strand_waiting_requests() {
+    let upstream = MockServer::start().await;
+    mock_sequence(
+        &upstream,
+        status_response(503, ERROR_503).set_delay(Duration::from_millis(300)),
+        1,
+        json_response(COMPLETION),
+    )
+    .await;
+    let gw = cached_gateway(&upstream).await;
+
+    let responses = futures::future::join_all(
+        (0..3).map(|_| gw.chat(Some(GATEWAY_KEY), deterministic_body(false))),
+    )
+    .await;
+
+    let statuses: Vec<u16> = responses.iter().map(|r| r.status().as_u16()).collect();
+    // The leader's 503 is its own; the two released waiters fetched and succeeded.
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 502).count(),
+        1,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        statuses.iter().filter(|s| **s == 200).count(),
+        2,
+        "{statuses:?}"
+    );
+}
+
+// ---- Reliability: byte-bounded cache --------------------------------------------------
+
+#[tokio::test]
+async fn a_cache_bounded_by_bytes_serves_hits() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let gw = start_gateway_with(
+        &upstream,
+        "[cache]\nmax_bytes = 1048576\nttl_secs = 60\n",
+        vec![],
+    )
+    .await;
+
+    let first = gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+    assert_eq!(cache_header(&first).as_deref(), Some("miss"));
+    let second = gw.chat(Some(GATEWAY_KEY), deterministic_body(false)).await;
+    assert_eq!(cache_header(&second).as_deref(), Some("hit"));
+    assert_eq!(upstream_calls(&upstream).await, 1);
+}
+
+#[tokio::test]
+async fn setting_both_cache_bounds_stops_startup_with_a_clear_message() {
+    let config = write_config(
+        "127.0.0.1:0",
+        "http://127.0.0.1:1",
+        "",
+        "\n[cache]\nmax_entries = 100\nmax_bytes = 1000\n",
+    );
+    let output = gateway_command(&config)
+        .output()
+        .await
+        .expect("run gateway binary");
+    let _ = std::fs::remove_file(&config);
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("not both"), "stderr was: {stderr}");
+}
+
+// ---- Reliability: background usage writes and retention --------------------------------
+
+/// A gateway config with metering on `db`, plus `usage_extra` lines in `[usage]`.
+fn metered_config(
+    listen: &str,
+    upstream: &MockServer,
+    db: &std::path::Path,
+    usage_extra: &str,
+) -> String {
+    format!(
+        "{}{}\n[usage]\nsqlite_path = \"{}\"\n{usage_extra}\n\n[admin]\napi_key_env = \"GW_TEST_ADMIN_KEY\"\n",
+        gateway_header(listen),
+        openai_provider("openai", upstream, "\"gpt-*\""),
+        db.display()
+    )
+}
+
+fn temp_db() -> (std::path::PathBuf, Vec<PathBuf>) {
+    let db = std::env::temp_dir().join(format!("gw-e2e-{}.db", uuid::Uuid::new_v4()));
+    let files = ["", "-wal", "-shm"]
+        .iter()
+        .map(|suffix| PathBuf::from(format!("{}{suffix}", db.display())))
+        .collect();
+    (db, files)
+}
+
+async fn admin_request_count(base: &str) -> u64 {
+    let body: Value = reqwest::Client::new()
+        .get(format!("{base}/admin/usage"))
+        .bearer_auth(ADMIN_KEY)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    body["totals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["requests"].as_u64().unwrap())
+        .sum()
+}
+
+#[tokio::test]
+async fn queued_usage_is_written_out_on_graceful_shutdown() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let (db, cleanup) = temp_db();
+
+    // First run: record some requests, then stop the gateway straight away.
+    let first = spawn_captured(|listen| metered_config(listen, &upstream, &db, ""), "info").await;
+    let http = reqwest::Client::new();
+    for _ in 0..5 {
+        let resp = http
+            .post(format!("{}/v1/chat/completions", first.base))
+            .bearer_auth(GATEWAY_KEY)
+            .json(&chat_body(false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+    }
+    first.sigterm();
+    let (exit, logs) = first.finish(Duration::from_secs(10)).await;
+    assert!(exit.success(), "{exit:?}");
+    assert!(logs.contains("usage writer closed"), "{logs}");
+
+    // Second run on the same database: every request from the first run is there.
+    let second = spawn_captured(|listen| metered_config(listen, &upstream, &db, ""), "warn").await;
+    assert_eq!(admin_request_count(&second.base).await, 5);
+
+    drop(second);
+    for file in cleanup {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[tokio::test]
+async fn reports_include_requests_made_a_moment_ago_with_buffered_writes() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let (db, cleanup) = temp_db();
+    let gw = spawn_captured(|listen| metered_config(listen, &upstream, &db, ""), "warn").await;
+    let http = reqwest::Client::new();
+
+    // Each request is followed at once by a report: the report must already
+    // include it, even though the write happens in the background.
+    for expected in 1..=6u64 {
+        let resp = http
+            .post(format!("{}/v1/chat/completions", gw.base))
+            .bearer_auth(GATEWAY_KEY)
+            .json(&chat_body(false))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(admin_request_count(&gw.base).await, expected);
+    }
+
+    drop(gw);
+    for file in cleanup {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[tokio::test]
+async fn usage_can_still_be_written_synchronously() {
+    let upstream = MockServer::start().await;
+    mock_upstream_chat(&upstream, json_response(COMPLETION)).await;
+    let (db, cleanup) = temp_db();
+    let gw = spawn_captured(
+        |listen| metered_config(listen, &upstream, &db, "write_buffer = 0"),
+        "warn",
+    )
+    .await;
+
+    let resp = reqwest::Client::new()
+        .post(format!("{}/v1/chat/completions", gw.base))
+        .bearer_auth(GATEWAY_KEY)
+        .json(&chat_body(false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    assert_eq!(admin_request_count(&gw.base).await, 1);
+
+    drop(gw);
+    for file in cleanup {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[tokio::test]
+async fn the_retention_task_runs_at_startup() {
+    let upstream = MockServer::start().await;
+    let (db, cleanup) = temp_db();
+    let gw = spawn_captured(
+        |listen| metered_config(listen, &upstream, &db, "retention_days = 30"),
+        "debug",
+    )
+    .await;
+    // The pruner's first pass is immediate; give it a moment, then read the log.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let logs = gw.kill().await;
+
+    assert!(
+        logs.contains("usage retention: nothing to delete"),
+        "{logs}"
+    );
+    for file in cleanup {
+        let _ = std::fs::remove_file(file);
+    }
+}
+
+#[tokio::test]
+async fn invalid_usage_settings_stop_startup() {
+    for (bad, expected) in [
+        ("retention_days = 0", "retention_days"),
+        ("write_buffer = 99999999", "write_buffer"),
+    ] {
+        let (db, _) = temp_db();
+        let upstream_url = "http://127.0.0.1:1";
+        let config = write_config(
+            "127.0.0.1:0",
+            upstream_url,
+            "",
+            &format!("\n[usage]\nsqlite_path = \"{}\"\n{bad}\n", db.display()),
+        );
+        let output = gateway_command(&config)
+            .output()
+            .await
+            .expect("run gateway binary");
+        let _ = std::fs::remove_file(&config);
+
+        assert!(!output.status.success(), "{bad}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "stderr was: {stderr}");
+    }
+}

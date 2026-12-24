@@ -28,6 +28,7 @@ pub async fn send_checked(
     let response = tokio::time::timeout(timeout, request.send())
         .await
         .map_err(|_| ProviderError {
+            retry_after: None,
             provider: provider.to_owned(),
             status: None,
             message: format!("timed out after {timeout:?} waiting for upstream"),
@@ -40,16 +41,35 @@ pub async fn send_checked(
     if status.is_success() {
         return Ok(response);
     }
-    match response.text().await {
-        Ok(body) => Err(from_status(provider, status.as_u16(), &body)),
+    let retry_after = parse_retry_after(response.headers());
+    let mut err = match response.text().await {
+        Ok(body) => from_status(provider, status.as_u16(), &body),
         Err(e) => {
             // The read error names the upstream URL: keep it out of the
             // client-visible message and in the log detail.
             let mut err = from_status(provider, status.as_u16(), "<unreadable body>");
             err.detail = Some(transport_detail(&e));
-            Err(err)
+            err
         }
-    }
+    };
+    err.retry_after = retry_after;
+    Err(err)
+}
+
+/// Reads a `Retry-After` header given as whole seconds.
+///
+/// The HTTP-date form is not interpreted (it needs a clock and is rare for
+/// LLM APIs); such a header counts as absent, which only means the caller
+/// falls back to its own backoff.
+pub fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let seconds: u64 = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(seconds))
 }
 
 /// JSON number for an `f32` setting such as `temperature`.
@@ -69,6 +89,7 @@ pub fn f32_to_json(value: f32) -> serde_json::Value {
 /// Builds a non-retryable error for a malformed upstream payload.
 pub fn invalid_response(provider: &str, detail: impl std::fmt::Display) -> ProviderError {
     ProviderError {
+        retry_after: None,
         provider: provider.to_owned(),
         status: None,
         message: format!("invalid upstream response: {detail}"),
@@ -87,6 +108,7 @@ pub fn is_retryable_status(status: u16) -> bool {
 /// All are treated as retryable: the request may succeed elsewhere.
 pub fn from_transport_error(provider: &str, err: &reqwest::Error) -> ProviderError {
     ProviderError {
+        retry_after: None,
         provider: provider.to_owned(),
         status: None,
         message: transport_summary(err).to_owned(),
@@ -128,6 +150,7 @@ pub fn transport_detail(err: &reqwest::Error) -> String {
 /// preferring the OpenAI-style `error.message` over the raw body.
 pub fn from_status(provider: &str, status: u16, body: &str) -> ProviderError {
     ProviderError {
+        retry_after: None,
         provider: provider.to_owned(),
         status: Some(status),
         message: extract_error_message(body),
@@ -167,6 +190,42 @@ mod tests {
         // The server log keeps the full detail.
         let detail = converted.detail.expect("detail for the logs");
         assert!(detail.contains("internal-path?token=abc123"), "{detail}");
+    }
+
+    fn headers_with(value: &str) -> reqwest::header::HeaderMap {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(
+            reqwest::header::RETRY_AFTER,
+            reqwest::header::HeaderValue::from_str(value).unwrap(),
+        );
+        h
+    }
+
+    #[test]
+    fn retry_after_is_read_as_whole_seconds() {
+        assert_eq!(
+            parse_retry_after(&headers_with("3")),
+            Some(Duration::from_secs(3))
+        );
+        assert_eq!(
+            parse_retry_after(&headers_with(" 0 ")),
+            Some(Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn unusable_retry_after_values_count_as_absent() {
+        for bad in [
+            "",
+            "soon",
+            "-1",
+            "1.5",
+            "Wed, 21 Oct 2026 07:28:00 GMT",
+            "99999999999999999999999",
+        ] {
+            assert_eq!(parse_retry_after(&headers_with(bad)), None, "{bad:?}");
+        }
+        assert_eq!(parse_retry_after(&reqwest::header::HeaderMap::new()), None);
     }
 
     #[test]

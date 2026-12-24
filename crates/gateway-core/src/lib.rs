@@ -11,6 +11,7 @@ pub mod glob;
 pub mod metering;
 pub mod pipeline;
 pub mod redaction;
+pub mod resilience;
 pub mod traits;
 pub mod types;
 
@@ -19,6 +20,7 @@ pub use error::{AuthError, GatewayError, ProviderError, RateLimited, UsageError}
 pub use metering::{StreamCall, UsageMeter};
 pub use pipeline::{Gateway, GatewayOutput, GatewayReply, RequestContext};
 pub use redaction::{RedactionStage, StreamRestorer};
+pub use resilience::{ProviderHealth, RetryPolicy};
 pub use traits::{
     Authenticator, CacheKeyStrategy, Candidate, LlmProvider, ModelPolicy, PricingTable,
     RateLimiter, Redactor, ResponseCache, RoutingPolicy, UsageReader, UsageSink,

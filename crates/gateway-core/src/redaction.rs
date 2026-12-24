@@ -401,6 +401,7 @@ mod tests {
         let failed = run(vec![
             Ok(chunk(Some("tail <EMA"), None)),
             Err(ProviderError {
+                retry_after: None,
                 provider: "p".into(),
                 status: None,
                 message: "cut".into(),

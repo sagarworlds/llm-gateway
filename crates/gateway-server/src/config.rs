@@ -46,6 +46,9 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
     /// Absent = route by each provider's `models` list, in config order.
     pub routing: Option<RoutingConfig>,
+    /// Absent = no retries and no circuit breaker (providers are simply tried
+    /// in order). Present = on, with the defaults below.
+    pub resilience: Option<ResilienceConfig>,
     /// Absent (or `enabled = false`) = response caching disabled.
     pub cache: Option<CacheConfig>,
     /// Absent (or `enabled = false`) = PII redaction disabled.
@@ -53,6 +56,52 @@ pub struct Config {
     /// `"provider/model"` (globs allowed) → USD per 1M tokens.
     #[serde(default)]
     pub pricing: BTreeMap<String, PriceConfig>,
+}
+
+/// `[resilience]` section: retry and circuit-breaker behaviour.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResilienceConfig {
+    /// Extra attempts on the last-resort provider after a transient failure
+    /// (0 = none). Earlier providers fall back to the next one immediately.
+    #[serde(default = "default_retries")]
+    pub retries: u32,
+    /// First pause before a retry; later pauses double.
+    #[serde(default = "default_retry_backoff_ms")]
+    pub retry_backoff_ms: u64,
+    /// Longest pause, and the longest upstream `Retry-After` that is obeyed;
+    /// a request asking for more is not retried.
+    #[serde(default = "default_max_retry_wait_secs")]
+    pub max_retry_wait_secs: u64,
+    /// Consecutive failures that open a provider's circuit (0 = no breaker).
+    #[serde(default = "default_breaker_failure_threshold")]
+    pub breaker_failure_threshold: u32,
+    /// How long an open circuit refuses calls before one trial call.
+    #[serde(default = "default_breaker_cooldown_secs")]
+    pub breaker_cooldown_secs: u64,
+}
+
+/// Most retries that make sense inside one request's time budget.
+const MAX_RETRIES: u32 = 10;
+
+fn default_retries() -> u32 {
+    1
+}
+
+fn default_retry_backoff_ms() -> u64 {
+    200
+}
+
+fn default_max_retry_wait_secs() -> u64 {
+    5
+}
+
+fn default_breaker_failure_threshold() -> u32 {
+    5
+}
+
+fn default_breaker_cooldown_secs() -> u64 {
+    30
 }
 
 /// `[routing]` section.
@@ -162,8 +211,11 @@ fn default_redaction_patterns() -> Vec<String> {
 pub struct CacheConfig {
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "default_max_entries")]
-    pub max_entries: u64,
+    /// Bound the cache by number of responses (default 10 000). Set either
+    /// this or `max_bytes`, not both.
+    pub max_entries: Option<u64>,
+    /// Bound the cache by approximate memory use instead.
+    pub max_bytes: Option<u64>,
     #[serde(default = "default_ttl_secs")]
     pub ttl_secs: u64,
     /// Cache only when `temperature == 0` or the client sends
@@ -176,9 +228,8 @@ fn default_true() -> bool {
     true
 }
 
-fn default_max_entries() -> u64 {
-    10_000
-}
+/// Cache size when neither `max_entries` nor `max_bytes` is given.
+const DEFAULT_MAX_ENTRIES: u64 = 10_000;
 
 fn default_ttl_secs() -> u64 {
     3600
@@ -189,7 +240,26 @@ fn default_ttl_secs() -> u64 {
 #[serde(deny_unknown_fields)]
 pub struct UsageConfig {
     pub sqlite_path: String,
+    /// How many usage records may wait to be written (they are stored in the
+    /// background so requests never wait for the database). 0 = write each
+    /// record before the response is sent.
+    #[serde(default = "default_write_buffer")]
+    pub write_buffer: usize,
+    /// Delete usage older than this many days (checked hourly). Absent = keep
+    /// everything.
+    pub retention_days: Option<u64>,
 }
+
+/// Default queue size for background usage writes.
+fn default_write_buffer() -> usize {
+    10_000
+}
+
+/// Largest accepted `usage.write_buffer`.
+const MAX_WRITE_BUFFER: usize = 1_000_000;
+
+/// Largest accepted `usage.retention_days` (100 years).
+const MAX_RETENTION_DAYS: u64 = 36_500;
 
 /// `[admin]` section. A separate key from the client keys: usage reports
 /// cover every client, so no client key may read them.
@@ -333,6 +403,23 @@ pub struct ResolvedProvider {
     pub timeout: Duration,
 }
 
+/// Validated retry and circuit-breaker settings.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedResilience {
+    pub retries: u32,
+    pub retry_backoff: Duration,
+    pub max_retry_wait: Duration,
+    /// `None` when the breaker is switched off.
+    pub breaker: Option<ResolvedBreaker>,
+}
+
+/// Validated circuit-breaker settings.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ResolvedBreaker {
+    pub failure_threshold: u32,
+    pub cooldown: Duration,
+}
+
 /// A validated routing rule.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResolvedRoutingRule {
@@ -356,10 +443,19 @@ pub struct ResolvedRedaction {
     pub custom: Vec<ResolvedCustomPattern>,
 }
 
+/// What bounds the response cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolvedCapacity {
+    /// Number of cached responses.
+    Entries(u64),
+    /// Approximate bytes of cached responses.
+    Bytes(u64),
+}
+
 /// Validated cache settings.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResolvedCache {
-    pub max_entries: u64,
+    pub capacity: ResolvedCapacity,
     pub ttl: Duration,
     pub only_deterministic: bool,
 }
@@ -385,8 +481,14 @@ pub struct ResolvedConfig {
     pub providers: Vec<ResolvedProvider>,
     /// Empty when no `[routing]` section is configured.
     pub routing_rules: Vec<ResolvedRoutingRule>,
+    /// `None` when there is no `[resilience]` section.
+    pub resilience: Option<ResolvedResilience>,
     /// SQLite path, when metering is enabled.
     pub usage_sqlite_path: Option<String>,
+    /// Queue size for background usage writes (0 = synchronous writes).
+    pub usage_write_buffer: usize,
+    /// How long usage is kept; `None` keeps it forever.
+    pub usage_retention: Option<Duration>,
     /// Admin API key, when the admin endpoint is enabled.
     pub admin_api_key: Option<String>,
     pub pricing: Vec<ResolvedPrice>,
@@ -507,6 +609,15 @@ impl Config {
             log_format: self.server.log_format,
             clients,
             providers,
+            resilience: self.resilience.map(|r| ResolvedResilience {
+                retries: r.retries,
+                retry_backoff: Duration::from_millis(r.retry_backoff_ms),
+                max_retry_wait: Duration::from_secs(r.max_retry_wait_secs),
+                breaker: (r.breaker_failure_threshold > 0).then(|| ResolvedBreaker {
+                    failure_threshold: r.breaker_failure_threshold,
+                    cooldown: Duration::from_secs(r.breaker_cooldown_secs),
+                }),
+            }),
             routing_rules: self
                 .routing
                 .map(|r| {
@@ -519,7 +630,16 @@ impl Config {
                         .collect()
                 })
                 .unwrap_or_default(),
-            usage_sqlite_path: self.usage.map(|u| u.sqlite_path),
+            usage_sqlite_path: self.usage.as_ref().map(|u| u.sqlite_path.clone()),
+            usage_write_buffer: self
+                .usage
+                .as_ref()
+                .map_or_else(default_write_buffer, |u| u.write_buffer),
+            usage_retention: self
+                .usage
+                .as_ref()
+                .and_then(|u| u.retention_days)
+                .map(|days| Duration::from_secs(days * 24 * 60 * 60)),
             admin_api_key,
             pricing,
             redaction: self
@@ -537,7 +657,10 @@ impl Config {
                         .collect(),
                 }),
             cache: self.cache.filter(|c| c.enabled).map(|c| ResolvedCache {
-                max_entries: c.max_entries,
+                capacity: match c.max_bytes {
+                    Some(bytes) => ResolvedCapacity::Bytes(bytes),
+                    None => ResolvedCapacity::Entries(c.max_entries.unwrap_or(DEFAULT_MAX_ENTRIES)),
+                },
                 ttl: Duration::from_secs(c.ttl_secs),
                 only_deterministic: c.only_deterministic,
             }),
@@ -628,7 +751,35 @@ impl Config {
             }
         }
         self.validate_routing()?;
+        self.validate_resilience()?;
         self.validate_metering()
+    }
+
+    fn validate_resilience(&self) -> Result<(), ConfigError> {
+        let Some(r) = &self.resilience else {
+            return Ok(());
+        };
+        let invalid = |msg: String| Err(ConfigError::Invalid(msg));
+        if r.retries > MAX_RETRIES {
+            return invalid(format!(
+                "resilience.retries must be at most {MAX_RETRIES}, got {}",
+                r.retries
+            ));
+        }
+        if r.retries > 0 && r.retry_backoff_ms == 0 {
+            return invalid("resilience.retry_backoff_ms must be > 0 when retries are on".into());
+        }
+        if r.max_retry_wait_secs == 0 {
+            return invalid("resilience.max_retry_wait_secs must be > 0".into());
+        }
+        if r.breaker_failure_threshold > 0 && r.breaker_cooldown_secs == 0 {
+            return invalid(
+                "resilience.breaker_cooldown_secs must be > 0 when the breaker is on \
+                 (set breaker_failure_threshold = 0 to turn it off)"
+                    .into(),
+            );
+        }
+        Ok(())
     }
 
     /// Every rule needs a model pattern and at least one known, distinct provider.
@@ -686,10 +837,28 @@ impl Config {
             if usage.sqlite_path.trim().is_empty() {
                 return invalid("usage.sqlite_path must not be empty".into());
             }
+            if usage.write_buffer > MAX_WRITE_BUFFER {
+                return invalid(format!(
+                    "usage.write_buffer must be at most {MAX_WRITE_BUFFER} (0 writes synchronously)"
+                ));
+            }
+            if let Some(days) = usage.retention_days {
+                if days == 0 || days > MAX_RETENTION_DAYS {
+                    return invalid(format!(
+                        "usage.retention_days must be between 1 and {MAX_RETENTION_DAYS}"
+                    ));
+                }
+            }
         }
         if let Some(cache) = &self.cache {
-            if cache.max_entries == 0 {
+            if cache.max_entries.is_some() && cache.max_bytes.is_some() {
+                return invalid("set either cache.max_entries or cache.max_bytes, not both".into());
+            }
+            if cache.max_entries == Some(0) {
                 return invalid("cache.max_entries must be > 0".into());
+            }
+            if cache.max_bytes == Some(0) {
+                return invalid("cache.max_bytes must be > 0".into());
             }
             if cache.ttl_secs == 0 {
                 return invalid("cache.ttl_secs must be > 0".into());
@@ -909,6 +1078,42 @@ mod tests {
     }
 
     #[test]
+    fn usage_write_buffer_and_retention_settings() {
+        let defaults = parse(&format!("{VALID}{METERED}"), "t", &env_with_admin).unwrap();
+        assert_eq!(defaults.usage_write_buffer, 10_000);
+        assert_eq!(defaults.usage_retention, None);
+
+        let tuned = METERED.replace(
+            "sqlite_path = \"gateway.db\"",
+            "sqlite_path = \"gateway.db\"\nwrite_buffer = 0\nretention_days = 90",
+        );
+        let cfg = parse(&format!("{VALID}{tuned}"), "t", &env_with_admin).unwrap();
+        assert_eq!(cfg.usage_write_buffer, 0);
+        assert_eq!(
+            cfg.usage_retention,
+            Some(Duration::from_secs(90 * 24 * 60 * 60))
+        );
+
+        for bad in [
+            "retention_days = 0",
+            "retention_days = 99999",
+            "write_buffer = 5000000",
+        ] {
+            let text = METERED.replace(
+                "sqlite_path = \"gateway.db\"",
+                &format!("sqlite_path = \"gateway.db\"\n{bad}"),
+            );
+            assert!(
+                matches!(
+                    parse(&format!("{VALID}{text}"), "t", &env_with_admin),
+                    Err(ConfigError::Invalid(_))
+                ),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
     fn parses_usage_admin_and_pricing() {
         let cfg = parse(&format!("{VALID}{METERED}"), "t", &env_with_admin).unwrap();
         assert_eq!(cfg.usage_sqlite_path.as_deref(), Some("gateway.db"));
@@ -965,7 +1170,7 @@ mod tests {
         assert_eq!(
             defaults.cache,
             Some(ResolvedCache {
-                max_entries: 10_000,
+                capacity: ResolvedCapacity::Entries(10_000),
                 ttl: Duration::from_secs(3600),
                 only_deterministic: true,
             })
@@ -977,11 +1182,26 @@ mod tests {
         assert_eq!(
             custom.cache,
             Some(ResolvedCache {
-                max_entries: 5,
+                capacity: ResolvedCapacity::Entries(5),
                 ttl: Duration::from_secs(9),
                 only_deterministic: false,
             })
         );
+    }
+
+    #[test]
+    fn the_cache_can_be_bounded_by_bytes_but_not_both_ways() {
+        let by_bytes = parse_str(&format!("{VALID}\n[cache]\nmax_bytes = 1048576\n")).unwrap();
+        assert_eq!(
+            by_bytes.cache.unwrap().capacity,
+            ResolvedCapacity::Bytes(1_048_576)
+        );
+
+        let both = format!("{VALID}\n[cache]\nmax_entries = 10\nmax_bytes = 1000\n");
+        match parse_str(&both) {
+            Err(ConfigError::Invalid(msg)) => assert!(msg.contains("not both"), "{msg}"),
+            other => panic!("expected Invalid, got {other:?}"),
+        }
     }
 
     #[test]
@@ -993,7 +1213,7 @@ mod tests {
 
     #[test]
     fn rejects_zero_cache_limits() {
-        for bad in ["max_entries = 0", "ttl_secs = 0"] {
+        for bad in ["max_entries = 0", "max_bytes = 0", "ttl_secs = 0"] {
             let text = format!("{VALID}\n[cache]\n{bad}\n");
             assert!(
                 matches!(parse_str(&text), Err(ConfigError::Invalid(_))),
@@ -1332,6 +1552,65 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn resilience_is_off_unless_the_section_exists() {
+        assert!(parse_str(VALID).unwrap().resilience.is_none());
+    }
+
+    #[test]
+    fn resilience_defaults_when_the_section_is_empty() {
+        let cfg = parse_str(&format!("{VALID}\n[resilience]\n")).unwrap();
+        assert_eq!(
+            cfg.resilience,
+            Some(ResolvedResilience {
+                retries: 1,
+                retry_backoff: Duration::from_millis(200),
+                max_retry_wait: Duration::from_secs(5),
+                breaker: Some(ResolvedBreaker {
+                    failure_threshold: 5,
+                    cooldown: Duration::from_secs(30),
+                }),
+            })
+        );
+    }
+
+    #[test]
+    fn resilience_can_be_tuned_and_the_breaker_switched_off() {
+        let text = format!(
+            "{VALID}\n[resilience]\nretries = 3\nretry_backoff_ms = 50\nmax_retry_wait_secs = 2\n\
+             breaker_failure_threshold = 0\n"
+        );
+        let r = parse_str(&text).unwrap().resilience.unwrap();
+        assert_eq!(r.retries, 3);
+        assert_eq!(r.retry_backoff, Duration::from_millis(50));
+        assert_eq!(r.max_retry_wait, Duration::from_secs(2));
+        assert_eq!(r.breaker, None);
+    }
+
+    #[test]
+    fn rejects_unusable_resilience_settings() {
+        for (bad, expected) in [
+            ("retries = 11", "at most 10"),
+            ("retry_backoff_ms = 0", "retry_backoff_ms"),
+            ("max_retry_wait_secs = 0", "max_retry_wait_secs"),
+            ("breaker_cooldown_secs = 0", "breaker_cooldown_secs"),
+        ] {
+            let text = format!("{VALID}\n[resilience]\n{bad}\n");
+            match parse_str(&text) {
+                Err(ConfigError::Invalid(msg)) => assert!(msg.contains(expected), "{bad}: {msg}"),
+                other => panic!("expected Invalid for {bad}, got {other:?}"),
+            }
+        }
+        // With retries off, a zero backoff is meaningless but harmless.
+        let ok = format!("{VALID}\n[resilience]\nretries = 0\nretry_backoff_ms = 0\n");
+        assert!(parse_str(&ok).is_ok());
+        let unknown = format!("{VALID}\n[resilience]\nbogus = 1\n");
+        assert!(matches!(
+            parse_str(&unknown),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 
     #[test]

@@ -8,6 +8,7 @@ license.workspace = true
 gateway-core = { path = "../gateway-core" }
 async-trait.workspace = true
 chrono.workspace = true
+fastrand.workspace = true
 governor.workspace = true
 moka.workspace = true
 regex.workspace = true
@@ -15,7 +16,6 @@ serde_json.workspace = true
 sha2.workspace = true
 sqlx.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tracing.workspace = true
 
-[dev-dependencies]
-tokio.workspace = true

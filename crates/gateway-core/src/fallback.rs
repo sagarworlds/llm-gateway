@@ -55,6 +55,7 @@ mod tests {
 
     fn failure(retryable: bool) -> ProviderError {
         ProviderError {
+            retry_after: None,
             provider: "p".into(),
             status: Some(if retryable { 503 } else { 400 }),
             message: "boom".into(),

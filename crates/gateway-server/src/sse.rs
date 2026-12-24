@@ -231,6 +231,7 @@ mod tests {
         let items: Vec<Result<ChatChunk, ProviderError>> = vec![
             Ok(ChatChunk::default()),
             Err(ProviderError {
+                retry_after: None,
                 provider: "p".into(),
                 status: None,
                 message: "cut".into(),

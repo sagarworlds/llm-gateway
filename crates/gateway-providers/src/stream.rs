@@ -81,6 +81,7 @@ impl StreamState {
     fn fail_with_detail(&mut self, retryable: bool, message: String, detail: Option<String>) {
         self.finished = true;
         self.pending.push_back(Err(ProviderError {
+            retry_after: None,
             provider: self.provider.clone(),
             status: None,
             message,

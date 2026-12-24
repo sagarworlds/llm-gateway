@@ -62,15 +62,16 @@ impl SqliteUsageStore {
     }
 }
 
-#[async_trait]
-impl UsageSink for SqliteUsageStore {
-    async fn record(&self, rec: UsageRecord) -> Result<(), UsageError> {
-        sqlx::query(
-            "INSERT INTO usage_records \
-             (client, provider, model, prompt_tokens, completion_tokens, \
-              cost_usd, cache_hit, latency_ms, at_ms) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        )
+/// The statement that stores one usage record.
+const INSERT_RECORD: &str = "INSERT INTO usage_records \
+     (client, provider, model, prompt_tokens, completion_tokens, \
+      cost_usd, cache_hit, latency_ms, at_ms) \
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+
+fn insert_query(
+    rec: &UsageRecord,
+) -> sqlx::query::Query<'_, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'_>> {
+    sqlx::query(INSERT_RECORD)
         .bind(&rec.client.0)
         .bind(&rec.provider)
         .bind(&rec.model)
@@ -81,11 +82,72 @@ impl UsageSink for SqliteUsageStore {
         // Saturate rather than wrap: a >292M-year latency is nonsense either way.
         .bind(i64::try_from(rec.latency_ms).unwrap_or(i64::MAX))
         .bind(rec.at.timestamp_millis())
-        .execute(&self.pool)
-        .await
-        .map_err(storage)?;
+}
+
+#[async_trait]
+impl UsageSink for SqliteUsageStore {
+    async fn record(&self, rec: UsageRecord) -> Result<(), UsageError> {
+        insert_query(&rec)
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?;
         Ok(())
     }
+
+    /// One transaction for the whole batch: far fewer disk syncs than one
+    /// insert each, and either every record is stored or none is.
+    async fn record_batch(&self, recs: Vec<UsageRecord>) -> Result<(), UsageError> {
+        let mut tx = self.pool.begin().await.map_err(storage)?;
+        for rec in &recs {
+            insert_query(rec).execute(&mut *tx).await.map_err(storage)?;
+        }
+        tx.commit().await.map_err(storage)
+    }
+}
+
+impl SqliteUsageStore {
+    /// Deletes records older than `cutoff`, returning how many were removed.
+    ///
+    /// # Errors
+    /// Returns [`UsageError`] if the database cannot be written.
+    pub async fn prune_older_than(
+        &self,
+        cutoff: chrono::DateTime<chrono::Utc>,
+    ) -> Result<u64, UsageError> {
+        let result = sqlx::query("DELETE FROM usage_records WHERE at_ms < ?")
+            .bind(cutoff.timestamp_millis())
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?;
+        Ok(result.rows_affected())
+    }
+}
+
+/// How often the retention task looks for old records.
+const PRUNE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// Starts a background task that deletes usage older than `retention`: once
+/// at startup, then every hour. Failures are logged and retried next time.
+///
+/// The task ends with the runtime; there is nothing to flush.
+pub fn spawn_retention_pruner(
+    store: std::sync::Arc<SqliteUsageStore>,
+    retention: std::time::Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(PRUNE_INTERVAL);
+        loop {
+            // The first tick fires immediately, which prunes at startup.
+            tick.tick().await;
+            let cutoff = chrono::Utc::now()
+                - chrono::Duration::from_std(retention).unwrap_or(chrono::Duration::MAX);
+            match store.prune_older_than(cutoff).await {
+                Ok(0) => tracing::debug!("usage retention: nothing to delete"),
+                Ok(removed) => tracing::info!(removed, "usage retention: deleted old records"),
+                Err(e) => tracing::warn!(error = %e, "usage retention failed; will retry"),
+            }
+        }
+    })
 }
 
 #[async_trait]
@@ -213,6 +275,36 @@ mod tests {
         let totals = store_with_data().await.totals(&query).await.unwrap();
         let tokens: u64 = totals.iter().map(|t| t.prompt_tokens).sum();
         assert_eq!(tokens, 25); // records at 200 and 300; 400 is excluded
+    }
+
+    #[tokio::test]
+    async fn a_batch_is_stored_together() {
+        let store = SqliteUsageStore::in_memory().await.unwrap();
+        let batch: Vec<_> = (0..50).map(|i| record("a", "m1", 1, 1, 100 + i)).collect();
+        store.record_batch(batch).await.unwrap();
+        let totals = store.totals(&UsageQuery::default()).await.unwrap();
+        assert_eq!(totals[0].requests, 50);
+        assert_eq!(totals[0].prompt_tokens, 50);
+    }
+
+    #[tokio::test]
+    async fn pruning_deletes_only_records_older_than_the_cutoff() {
+        let store = store_with_data().await; // records at 100, 200, 300, 400
+        let removed = store.prune_older_than(at(300)).await.unwrap();
+        assert_eq!(removed, 2, "the records at 100 and 200");
+        let left: u64 = store
+            .totals(&UsageQuery::default())
+            .await
+            .unwrap()
+            .iter()
+            .map(|t| t.requests)
+            .sum();
+        assert_eq!(left, 2);
+        assert_eq!(
+            store.prune_older_than(at(300)).await.unwrap(),
+            0,
+            "idempotent"
+        );
     }
 
     #[tokio::test]

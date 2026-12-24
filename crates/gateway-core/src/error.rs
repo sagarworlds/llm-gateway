@@ -20,6 +20,9 @@ pub struct ProviderError {
     pub detail: Option<String>,
     /// Whether trying another provider could succeed (timeouts, 429, 5xx).
     pub retryable: bool,
+    /// How long the upstream asked callers to wait before retrying (its
+    /// `Retry-After` header), when it sent one.
+    pub retry_after: Option<std::time::Duration>,
 }
 
 fn status_suffix(status: Option<u16>) -> String {
@@ -115,6 +118,7 @@ mod tests {
     #[test]
     fn provider_error_display_includes_status() {
         let err = ProviderError {
+            retry_after: None,
             provider: "openai".into(),
             status: Some(503),
             message: "overloaded".into(),

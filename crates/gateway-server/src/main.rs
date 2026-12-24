@@ -8,18 +8,20 @@ use std::time::Duration;
 
 use gateway_core::{
     Candidate, ClientId, Gateway, LlmProvider, ResponseCaching, RoutingPolicy, UsageMeter,
-    UsageReader,
+    UsageReader, UsageSink,
 };
 use gateway_policies::{
-    ClientLimit, ClientModelAllowlist, ConfigPricingTable, CustomPattern, FirstMatchRouting,
-    GovernorRateLimiter, MokaResponseCache, PriceEntry, RegexRedactor, RoutingRule, RuleRouting,
-    Sha256KeyStrategy, SqliteUsageStore, StaticKeyAuthenticator,
+    spawn_retention_pruner, BufferedUsageSink, CacheCapacity, ClientLimit, ClientModelAllowlist,
+    ConfigPricingTable, ConsecutiveFailureBreaker, CustomPattern, ExponentialBackoff,
+    FirstMatchRouting, FlushBeforeRead, GovernorRateLimiter, MokaResponseCache, PriceEntry,
+    RegexRedactor, RoutingRule, RuleRouting, Sha256KeyStrategy, SqliteUsageStore,
+    StaticKeyAuthenticator,
 };
 use gateway_providers::{
     AnthropicProvider, AnthropicSettings, OllamaProvider, OllamaSettings, OpenAiProvider,
     OpenAiSettings,
 };
-use gateway_server::config::{self, LogFormat, ProviderKind, ResolvedConfig};
+use gateway_server::config::{self, LogFormat, ProviderKind, ResolvedCapacity, ResolvedConfig};
 use gateway_server::{AdminState, HttpSettings, ModelCatalog};
 use tracing_subscriber::EnvFilter;
 
@@ -45,7 +47,7 @@ async fn run() -> Result<(), String> {
     // errors above go to stderr as plain text.
     init_logging(config.log_format);
 
-    let (gateway, admin) = build_gateway(&config).await?;
+    let (gateway, admin, usage_writer) = build_gateway(&config).await?;
     let settings = HttpSettings {
         max_body_bytes: config.max_body_bytes,
         request_timeout: config.request_timeout,
@@ -65,7 +67,15 @@ async fn run() -> Result<(), String> {
         .map_err(|e| format!("cannot listen on {}: {e}", config.listen))?;
     tracing::info!(listen = %config.listen, config = %path.display(), "gateway started");
 
-    serve_until_shutdown(listener, app, config.shutdown_timeout).await
+    let served = serve_until_shutdown(listener, app, config.shutdown_timeout).await;
+
+    // Requests have finished (or been cut off): write out any queued usage
+    // before exiting, so a clean shutdown loses no records.
+    if let Some(writer) = usage_writer {
+        writer.close().await;
+        tracing::info!(dropped = writer.dropped(), "usage writer closed");
+    }
+    served
 }
 
 /// Installs the global logger: JSON lines by default, text for development.
@@ -208,7 +218,9 @@ fn build_provider(
 
 /// Wires config into concrete stages. Returns the admin API state too when
 /// the admin endpoint is configured.
-async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<AdminState>), String> {
+async fn build_gateway(
+    config: &ResolvedConfig,
+) -> Result<(Gateway, Option<AdminState>, Option<Arc<BufferedUsageSink>>), String> {
     let http = reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .build()
@@ -290,6 +302,22 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
         gateway = gateway.with_rate_limiter(Arc::new(GovernorRateLimiter::new(limits)));
     }
 
+    if let Some(resilience) = &config.resilience {
+        if resilience.retries > 0 {
+            gateway = gateway.with_retry_policy(Arc::new(ExponentialBackoff::new(
+                resilience.retries,
+                resilience.retry_backoff,
+                resilience.max_retry_wait,
+            )));
+        }
+        if let Some(breaker) = &resilience.breaker {
+            gateway = gateway.with_provider_health(Arc::new(ConsecutiveFailureBreaker::new(
+                breaker.failure_threshold,
+                breaker.cooldown,
+            )));
+        }
+    }
+
     let allowlists: Vec<(String, Vec<String>)> = config
         .clients
         .iter()
@@ -315,12 +343,19 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
 
     if let Some(cache) = &config.cache {
         gateway = gateway.with_caching(ResponseCaching::new(
-            Arc::new(MokaResponseCache::new(cache.max_entries, cache.ttl)),
+            Arc::new(MokaResponseCache::new(
+                match cache.capacity {
+                    ResolvedCapacity::Entries(n) => CacheCapacity::Entries(n),
+                    ResolvedCapacity::Bytes(n) => CacheCapacity::Bytes(n),
+                },
+                cache.ttl,
+            )),
             Arc::new(Sha256KeyStrategy::new(cache.only_deterministic)),
         ));
     }
 
     let mut admin = None;
+    let mut usage_writer = None;
     if let Some(db_path) = &config.usage_sqlite_path {
         let store = Arc::new(
             SqliteUsageStore::connect(Path::new(db_path))
@@ -338,8 +373,24 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
                 })
                 .collect(),
         );
-        gateway =
-            gateway.with_usage_meter(Arc::new(UsageMeter::new(Arc::new(pricing), store.clone())));
+
+        // Writes go through a background queue (so requests never wait for the
+        // database) unless the buffer is set to 0; reports flush it first so
+        // they always include everything recorded so far.
+        let (sink, reader): (Arc<dyn UsageSink>, Arc<dyn UsageReader>) =
+            if config.usage_write_buffer > 0 {
+                let buffered = BufferedUsageSink::spawn(store.clone(), config.usage_write_buffer);
+                usage_writer = Some(buffered.clone());
+                let reader = FlushBeforeRead::new(buffered.clone(), store.clone());
+                (buffered, Arc::new(reader))
+            } else {
+                (store.clone(), store.clone())
+            };
+        gateway = gateway.with_usage_meter(Arc::new(UsageMeter::new(Arc::new(pricing), sink)));
+
+        if let Some(retention) = config.usage_retention {
+            spawn_retention_pruner(store.clone(), retention);
+        }
 
         if let Some(admin_key) = &config.admin_api_key {
             admin = Some(AdminState {
@@ -347,9 +398,9 @@ async fn build_gateway(config: &ResolvedConfig) -> Result<(Gateway, Option<Admin
                     admin_key.clone(),
                     ClientId("admin".into()),
                 )])),
-                usage: store as Arc<dyn UsageReader>,
+                usage: reader,
             });
         }
     }
-    Ok((gateway, admin))
+    Ok((gateway, admin, usage_writer))
 }

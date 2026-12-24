@@ -67,6 +67,11 @@ rules = [
 # Omit [usage] to disable metering and the /admin endpoints entirely.
 [usage]
 sqlite_path = "gateway.db"
+# Records are written in the background; this many may wait (0 = write each
+# record before responding).
+# write_buffer = 10000
+# Delete usage older than this many days (checked hourly). Omit to keep it all.
+# retention_days = 90
 
 # Key for GET /admin/usage. Must differ from every client key, because the
 # report covers all clients.
@@ -84,7 +89,7 @@ api_key_env = "GW_ADMIN_KEY"
 # never cached.
 [cache]
 enabled = true
-max_entries = 10_000
+max_entries = 10_000        # or bound by memory instead: max_bytes = 268435456 (not both)
 ttl_secs = 3600             # 1 .. 315360000 (10 years)
 only_deterministic = true   # cache only when temperature == 0 or header X-Gateway-Cache: on
 
@@ -97,3 +102,14 @@ enabled = true
 patterns = ["email", "phone_in", "phone_intl", "credit_card", "pan_in"]
 # Your own patterns: `name` becomes the placeholder label, e.g. <EMPLOYEE_ID_1>.
 custom = [{ name = "EMPLOYEE_ID", regex = "EMP-\\d{6}" }]
+
+# --- Reliability ---------------------------------------------------------------
+# Off unless this section exists. Retries the last provider in the chain after a
+# transient failure (honouring Retry-After) and skips providers that keep
+# failing while another is available. See the README for the exact rules.
+# [resilience]
+# retries = 1
+# retry_backoff_ms = 200
+# max_retry_wait_secs = 5
+# breaker_failure_threshold = 5     # 0 turns the breaker off
+# breaker_cooldown_secs = 30
