@@ -106,6 +106,27 @@ impl UsageSink for SqliteUsageStore {
 }
 
 impl SqliteUsageStore {
+    /// Checks that the database can currently be written, by running a write
+    /// statement that changes nothing. It fails on a read-only database or one
+    /// whose write lock is held elsewhere (it does not notice a full disk,
+    /// because nothing is actually written). Cheap enough for a readiness probe.
+    ///
+    /// This is one autocommit statement, never `BEGIN` + `ROLLBACK`: callers
+    /// bound it with a timeout, and cancelling between two statements would
+    /// hand a connection with an open write transaction back to the pool,
+    /// blocking every other writer. A cancelled single statement leaves nothing
+    /// open.
+    ///
+    /// # Errors
+    /// Returns [`UsageError`] describing what is wrong.
+    pub async fn ping(&self) -> Result<(), UsageError> {
+        sqlx::query("DELETE FROM usage_records WHERE 0")
+            .execute(&self.pool)
+            .await
+            .map_err(storage)?;
+        Ok(())
+    }
+
     /// Deletes records older than `cutoff`, returning how many were removed.
     ///
     /// # Errors
@@ -305,6 +326,24 @@ mod tests {
             0,
             "idempotent"
         );
+    }
+
+    #[tokio::test]
+    async fn ping_succeeds_on_a_healthy_database_and_leaves_it_usable() {
+        let store = SqliteUsageStore::in_memory().await.unwrap();
+        store.ping().await.unwrap();
+        store.ping().await.unwrap();
+        // The write lock was released: normal writes still work.
+        store.record(record("a", "m", 1, 1, 100)).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ping_changes_nothing() {
+        let store = SqliteUsageStore::in_memory().await.unwrap();
+        store.record(record("a", "m", 1, 1, 100)).await.unwrap();
+        store.ping().await.unwrap();
+        let totals = store.totals(&UsageQuery::default()).await.unwrap();
+        assert_eq!(totals.iter().map(|t| t.requests).sum::<u64>(), 1);
     }
 
     #[tokio::test]

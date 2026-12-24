@@ -112,6 +112,17 @@ impl ConsecutiveFailureBreaker {
         }
     }
 
+    /// Whether `provider`'s circuit is currently open or on trial (that is,
+    /// not simply healthy). Read-only: unlike `try_acquire` it never starts a
+    /// trial request, so it is safe to call from monitoring.
+    pub fn is_open(&self, provider: &str) -> bool {
+        let circuits = self.circuits.lock().unwrap_or_else(PoisonError::into_inner);
+        matches!(
+            circuits.get(provider),
+            Some(Circuit::Open { .. } | Circuit::HalfOpen { .. })
+        )
+    }
+
     fn with_circuit<R>(&self, provider: &str, f: impl FnOnce(&mut Circuit) -> R) -> R {
         // A poisoned lock only means another thread panicked mid-update of a
         // plain value; carrying on with the data is safe here.
@@ -341,6 +352,21 @@ mod tests {
         assert!(!b.try_acquire("p"));
         advance(&now, secs(30));
         assert!(b.try_acquire("p"), "a new trial after another cooldown");
+    }
+
+    #[test]
+    fn is_open_reports_state_without_starting_a_trial() {
+        let (b, now) = breaker(1);
+        assert!(!b.is_open("p"), "unknown providers are healthy");
+        b.record_failure("p");
+        assert!(b.is_open("p"));
+        advance(&now, secs(30));
+        // Looking must not hand out the one trial request.
+        assert!(b.is_open("p"));
+        assert!(b.is_open("p"));
+        assert!(b.try_acquire("p"), "the trial is still available");
+        b.record_success("p");
+        assert!(!b.is_open("p"));
     }
 
     #[test]

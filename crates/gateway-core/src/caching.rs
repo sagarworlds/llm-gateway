@@ -12,9 +12,11 @@ use crate::types::{CacheKey, ChatRequest, ChatResponse};
 
 /// Outcome of a cache lookup.
 pub enum CacheLookup {
-    /// Served from cache, or from an identical request that was already being
-    /// fetched; no provider call is needed.
+    /// Served from the cache; no provider call is needed.
     Hit(ChatResponse),
+    /// Served from an identical request that was already being fetched; no
+    /// provider call is needed either.
+    Coalesced(ChatResponse),
     /// Nobody else is fetching this response: the caller should, then pass
     /// the [`Flight`] to [`ResponseCaching::complete`] to store the result and
     /// release the requests waiting on it. Dropping the flight (an error, a
@@ -122,7 +124,7 @@ impl ResponseCaching {
 
         if let Some(rx) = follower {
             return match rx.await {
-                Ok(Some(resp)) => CacheLookup::Hit(resp),
+                Ok(Some(resp)) => CacheLookup::Coalesced(resp),
                 // The leader failed or was cancelled: fetch it ourselves.
                 Ok(None) | Err(_) => CacheLookup::Miss(Some(key)),
             };
@@ -254,7 +256,7 @@ mod tests {
 
         for f in followers {
             match f.await {
-                CacheLookup::Hit(resp) => assert_eq!(resp.content, "answer"),
+                CacheLookup::Coalesced(resp) => assert_eq!(resp.content, "answer"),
                 _ => panic!("expected the leader's response"),
             }
         }
@@ -317,6 +319,6 @@ mod tests {
         drop(cancelled);
         stage.complete(flight, &response("answer")).await;
 
-        assert!(matches!(patient.await, CacheLookup::Hit(r) if r.content == "answer"));
+        assert!(matches!(patient.await, CacheLookup::Coalesced(r) if r.content == "answer"));
     }
 }
