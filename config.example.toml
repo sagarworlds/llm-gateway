@@ -81,6 +81,16 @@ sqlite_path = "gateway.db"
 # [metrics]
 # api_key_env = "GW_METRICS_KEY"
 
+# --- Tracing ------------------------------------------------------------------
+# Omit [tracing] to export no traces. Sends OpenTelemetry traces over OTLP/HTTP
+# (protobuf; usually port 4318): one per request, with spans for the cache
+# lookup and every provider attempt. Prompts and responses are never included.
+# [tracing]
+# otlp_endpoint = "http://otel-collector:4318"   # "/v1/traces" is added
+# service_name = "llm-gateway"
+# sample_ratio = 1.0                              # share of new traces to record
+# headers_env = "GW_OTLP_HEADERS"                 # "name=value,..." (e.g. a backend API key)
+
 # Key for GET /admin/usage. Must differ from every client key, because the
 # report covers all clients.
 [admin]

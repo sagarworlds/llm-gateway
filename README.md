@@ -81,7 +81,10 @@ translates to and from each provider's native API, streaming included.
   `GET /admin/usage` report.
 - Observability: a Prometheus `GET /metrics` endpoint (requests, latency,
   cache outcomes, provider calls, circuit state, tokens and cost) and a
-  `GET /ready` readiness probe that also turns unready as shutdown begins.
+  `GET /ready` readiness probe that also turns unready as shutdown begins, and
+  OpenTelemetry traces over OTLP/HTTP (`[tracing]`): one trace per request with
+  a span for the cache lookup and for every provider attempt, continuing the
+  caller's W3C `traceparent`.
 - OpenAI-shaped error responses.
 - One choice per request: `n` other than `1` is rejected with
   `400 invalid_request_error` for every provider, streamed or not.
@@ -96,9 +99,8 @@ translates to and from each provider's native API, streaming included.
   only plain text messages are translated).
 - Redis-backed cache and rate limiter for multi-instance deployments.
 - Per-client budgets with a hard cut-off.
-- OpenTelemetry tracing (a span per provider call, W3C `traceparent`
-  propagation). Not built yet: it adds a large dependency tree, so it is
-  proposed separately.
+- Forwarding `traceparent` to providers, and exporting metrics or logs over
+  OpenTelemetry (traces are exported today; metrics are served to Prometheus).
 
 ## Quick start
 
@@ -175,6 +177,7 @@ commented starting point is in [`config.example.toml`](config.example.toml).
 | `[cache]` | Response cache | no (off when absent) |
 | `[redaction]` | PII redaction | no (off when absent) |
 | `[metrics]` | Prometheus `/metrics` endpoint | no (off when absent) |
+| `[tracing]` | OpenTelemetry trace export (OTLP/HTTP) | no (off when absent) |
 | `[usage]` | SQLite usage metering | no (off when absent) |
 | `[admin]` | Key for `GET /admin/usage`; needs `[usage]` | no |
 | `[pricing]` | USD per 1M tokens, by `provider/model` glob | no |
@@ -215,6 +218,8 @@ both), `ttl_secs` (`3600`, at most 10 years = `315360000`), `only_deterministic`
 (`true`). `[redaction]`: `enabled` (`true`), `patterns` (all built-ins),
 `custom`. `[usage]`: `sqlite_path`, `write_buffer` (`10000`), `retention_days`.
 `[admin]`: `api_key_env`. `[metrics]`: `enabled` (`true`), `api_key_env`.
+`[tracing]`: `enabled` (`true`), `otlp_endpoint` (required), `service_name`
+(`"llm-gateway"`), `sample_ratio` (`1.0`), `headers_env`.
 `[resilience]`: `retries` (`1`), `retry_backoff_ms`
 (`200`), `max_retry_wait_secs` (`5`), `breaker_failure_threshold` (`5`),
 `breaker_cooldown_secs` (`30`). Details are in the feature sections below.
@@ -522,8 +527,8 @@ client, provider and model.
 
 ### Observability
 
-Two endpoints for the systems that run the gateway. Neither exposes prompts or
-responses.
+Readiness, metrics and traces for the systems that run the gateway. None of
+them exposes prompts or responses.
 
 **Readiness: `GET /ready`.** `/health` only says the process is alive.
 `/ready` says it can take traffic: it answers `200` with
@@ -604,6 +609,45 @@ label, and unknown URLs share one `unmatched` route, so callers cannot grow the
 number of series. Counters reset when the process restarts, as Prometheus
 expects. The numbers come from the live process, so unlike the SQLite usage
 report they are not affected by retention and cover only the time since start.
+
+**Tracing: `[tracing]`.** With a collector or a hosted backend that accepts
+OTLP over HTTP, the gateway exports one trace per request:
+
+```toml
+[tracing]
+otlp_endpoint = "http://otel-collector:4318"   # `/v1/traces` is added for you
+service_name = "llm-gateway"                    # default
+sample_ratio = 1.0                              # share of new traces to record
+# headers_env = "GW_OTLP_HEADERS"               # "name=value,name2=value2", e.g. an API key
+```
+
+Only OTLP over HTTP with protobuf is supported (the usual port is `4318`, not
+the gRPC `4317`). Each trace has these spans:
+
+| Span | Kind | Attributes |
+|---|---|---|
+| `POST /v1/chat/completions` | server | `request_id`, `client`, `http.route`, `http.request.method`, `http.response.status_code`; marked as an error for `5xx` |
+| `cache.lookup` | internal | `result`: `hit`, `coalesced`, `miss` or `bypass`. Only when the cache is on; a coalesced request's span lasts as long as it waited for the leader. |
+| `provider.call` | client | `provider`, `model`, `attempt` (`2` for the first retry), `outcome` (`success`, `transient`, `rejected`); marked as an error on failure. One span per attempt, so fallbacks and retries appear as siblings. |
+
+The request span covers the time until the response starts, as in the metrics;
+for a stream, `provider.call` ends at the first chunk. Probes (`/health`,
+`/ready`, `/metrics`) are never traced.
+
+- **Joining a caller's trace.** An incoming W3C `traceparent` is continued:
+  the request span becomes a child of the caller's span, and the caller's
+  sampling decision is followed, so a caller that did not sample is not traced
+  here. New traces are sampled at `sample_ratio`. `traceparent` is not
+  forwarded to providers.
+- **Finding a trace from a log line.** Log lines carry `request_id`, which is
+  an attribute on the request span, so search your tracing backend for it.
+- **Content stays out.** See [Security notes](#security-notes).
+- **Failure and shutdown.** Spans are batched and sent in the background; an
+  unreachable collector never affects requests, and shutdown waits at most 5
+  seconds to send what is left. The standard `OTEL_BSP_*` batch settings apply
+  (for example `OTEL_BSP_SCHEDULE_DELAY`, in milliseconds, default `5000`).
+- **Not measured.** The cost of tracing on the request path has not been
+  benchmarked; lower `sample_ratio` if it matters for your load.
 
 ## API reference
 
@@ -720,6 +764,12 @@ included in the image at `/etc/gateway/config.example.toml`.
   spend. Set `[metrics] api_key_env` (it must differ from every client key) or
   keep the endpoint on a private network; without a key the gateway warns at
   startup. Labels never include prompts, keys or the requested model name.
+- **Traces carry no content.** Exported spans hold the request id, client,
+  route, status, provider, model name, attempt number and outcome, never
+  prompts, responses, keys or provider error text, and log lines are not
+  exported (their text can quote a prompt). Backends are usually third parties,
+  so keep it that way if you add attributes. Export headers (such as a
+  backend API key) come from an environment variable, like every other secret.
 - **Authentication comes first.** Unauthenticated requests are rejected before
   the body is read or any other work is done.
 - **Logs.** The gateway does not log prompts or responses. Provider error

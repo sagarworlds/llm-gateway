@@ -35,6 +35,29 @@ pub enum CacheResult {
     Bypass,
 }
 
+impl CacheResult {
+    /// Stable lowercase name, shared by metrics labels and trace attributes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hit => "hit",
+            Self::Coalesced => "coalesced",
+            Self::Miss => "miss",
+            Self::Bypass => "bypass",
+        }
+    }
+}
+
+impl AttemptOutcome {
+    /// Stable lowercase name, shared by metrics labels and trace attributes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::Transient => "transient",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
 /// Receives notable pipeline events. Implementations must be cheap and must
 /// not block: they run on the request path.
 pub trait GatewayObserver: Send + Sync {

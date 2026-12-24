@@ -302,25 +302,14 @@ impl GatewayObserver for PrometheusMetrics {
     }
 
     fn cache_result(&self, client: &ClientId, result: CacheResult) {
-        let label = match result {
-            CacheResult::Hit => "hit",
-            CacheResult::Coalesced => "coalesced",
-            CacheResult::Miss => "miss",
-            CacheResult::Bypass => "bypass",
-        };
         self.cache_results
-            .with_label_values(&[&client.0, label])
+            .with_label_values(&[&client.0, result.as_str()])
             .inc();
     }
 
     fn provider_attempt(&self, provider: &str, outcome: AttemptOutcome, elapsed: Duration) {
-        let label = match outcome {
-            AttemptOutcome::Success => "success",
-            AttemptOutcome::Transient => "transient",
-            AttemptOutcome::Rejected => "rejected",
-        };
         self.provider_attempts
-            .with_label_values(&[provider, label])
+            .with_label_values(&[provider, outcome.as_str()])
             .inc();
         self.provider_duration
             .with_label_values(&[provider])

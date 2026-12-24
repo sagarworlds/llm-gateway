@@ -46,6 +46,8 @@ pub struct Config {
     pub admin: Option<AdminConfig>,
     /// Absent (or `enabled = false`) = no `/metrics` endpoint.
     pub metrics: Option<MetricsConfig>,
+    /// Absent (or `enabled = false`) = no trace export.
+    pub tracing: Option<TracingConfig>,
     /// Absent = route by each provider's `models` list, in config order.
     pub routing: Option<RoutingConfig>,
     /// Absent = no retries and no circuit breaker (providers are simply tried
@@ -58,6 +60,34 @@ pub struct Config {
     /// `"provider/model"` (globs allowed) → USD per 1M tokens.
     #[serde(default)]
     pub pricing: BTreeMap<String, PriceConfig>,
+}
+
+/// `[tracing]` section: OpenTelemetry trace export over OTLP/HTTP.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TracingConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Collector base URL, e.g. `http://localhost:4318`. `/v1/traces` is added.
+    pub otlp_endpoint: String,
+    /// The `service.name` traces are reported under.
+    #[serde(default = "default_service_name")]
+    pub service_name: String,
+    /// Fraction of new traces to record, `0.0..=1.0`. A request that arrives
+    /// with a sampled `traceparent` is always recorded.
+    #[serde(default = "default_sample_ratio")]
+    pub sample_ratio: f64,
+    /// Environment variable holding extra export headers as `name=value,...`
+    /// (for example an API key for a hosted backend).
+    pub headers_env: Option<String>,
+}
+
+fn default_service_name() -> String {
+    "llm-gateway".to_owned()
+}
+
+fn default_sample_ratio() -> f64 {
+    1.0
 }
 
 /// `[metrics]` section: the Prometheus `/metrics` endpoint.
@@ -416,6 +446,17 @@ pub struct ResolvedProvider {
     pub timeout: Duration,
 }
 
+/// Validated trace-export settings.
+#[derive(Debug, PartialEq)]
+pub struct ResolvedTracing {
+    /// Full URL traces are posted to (ends in `/v1/traces`).
+    pub traces_url: String,
+    pub service_name: String,
+    pub sample_ratio: f64,
+    /// Extra headers sent with every export. Values may be secrets.
+    pub headers: Vec<(String, String)>,
+}
+
 /// Validated `/metrics` settings.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ResolvedMetrics {
@@ -505,6 +546,8 @@ pub struct ResolvedConfig {
     pub resilience: Option<ResolvedResilience>,
     /// `None` when `/metrics` is not enabled.
     pub metrics: Option<ResolvedMetrics>,
+    /// `None` when trace export is not enabled.
+    pub tracing: Option<ResolvedTracing>,
     /// SQLite path, when metering is enabled.
     pub usage_sqlite_path: Option<String>,
     /// Queue size for background usage writes (0 = synchronous writes).
@@ -634,6 +677,12 @@ impl Config {
             None => None,
         };
 
+        let tracing = self
+            .tracing
+            .filter(|t| t.enabled)
+            .map(|t| resolve_tracing(t, env))
+            .transpose()?;
+
         let pricing = self
             .pricing
             .into_iter()
@@ -654,6 +703,7 @@ impl Config {
             clients,
             providers,
             metrics,
+            tracing,
             resilience: self.resilience.map(|r| ResolvedResilience {
                 retries: r.retries,
                 retry_backoff: Duration::from_millis(r.retry_backoff_ms),
@@ -936,6 +986,83 @@ impl Config {
         }
         Ok(())
     }
+}
+
+/// Validates `[tracing]` and reads its header secrets from the environment.
+fn resolve_tracing(
+    t: TracingConfig,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<ResolvedTracing, ConfigError> {
+    let invalid = |msg: String| ConfigError::Invalid(format!("[tracing] {msg}"));
+
+    let endpoint = t.otlp_endpoint.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(endpoint)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some())
+        .ok_or_else(|| {
+            invalid(format!(
+                "otlp_endpoint `{}` must be an http:// or https:// URL",
+                t.otlp_endpoint
+            ))
+        })?;
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err(invalid(
+            "otlp_endpoint must not have a query or fragment".into(),
+        ));
+    }
+    if t.service_name.trim().is_empty() {
+        return Err(invalid("service_name must not be empty".into()));
+    }
+    if !(0.0..=1.0).contains(&t.sample_ratio) {
+        // The range check also rejects NaN.
+        return Err(invalid(format!(
+            "sample_ratio must be between 0.0 and 1.0, got {}",
+            t.sample_ratio
+        )));
+    }
+    let headers = match t.headers_env.as_deref() {
+        Some(var) => parse_export_headers(&require_env(env, var, "[tracing]")?)
+            .map_err(|e| invalid(format!("`{var}`: {e}")))?,
+        None => Vec::new(),
+    };
+
+    // Collectors expect OTLP/HTTP traces at this path; accept a URL that
+    // already ends with it.
+    let traces_url = if endpoint.ends_with("/v1/traces") {
+        endpoint.to_owned()
+    } else {
+        format!("{endpoint}/v1/traces")
+    };
+    Ok(ResolvedTracing {
+        traces_url,
+        service_name: t.service_name.trim().to_owned(),
+        sample_ratio: t.sample_ratio,
+        headers,
+    })
+}
+
+/// Parses `name=value,name2=value2`. Errors never echo a value, because values
+/// are usually secrets.
+fn parse_export_headers(raw: &str) -> Result<Vec<(String, String)>, String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|pair| !pair.is_empty())
+        .enumerate()
+        .map(|(i, pair)| {
+            let (name, value) = pair
+                .split_once('=')
+                .ok_or_else(|| format!("entry {} is not `name=value`", i + 1))?;
+            let name = name.trim();
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return Err(format!("entry {} has an invalid header name", i + 1));
+            }
+            Ok((name.to_owned(), value.trim().to_owned()))
+        })
+        .collect()
 }
 
 fn require_env(
@@ -1597,6 +1724,114 @@ mod tests {
                 "{bad}"
             );
         }
+    }
+
+    fn tracing_config(body: &str) -> Result<ResolvedConfig, ConfigError> {
+        let env_tracing = |var: &str| match var {
+            "GW_OTLP_HEADERS" => Some("api-key=s3cret, x-team = core".to_owned()),
+            "GW_BAD_HEADERS" => Some("no-equals-sign".to_owned()),
+            other => env(other),
+        };
+        parse(&format!("{VALID}\n[tracing]\n{body}"), "t", &env_tracing)
+    }
+
+    #[test]
+    fn tracing_is_off_unless_enabled() {
+        assert!(parse_str(VALID).unwrap().tracing.is_none());
+        let off = tracing_config("enabled = false\notlp_endpoint = \"http://c:4318\"").unwrap();
+        assert!(off.tracing.is_none());
+    }
+
+    #[test]
+    fn tracing_defaults_and_endpoint_normalisation() {
+        let t = tracing_config("otlp_endpoint = \"http://collector:4318/\"")
+            .unwrap()
+            .tracing
+            .unwrap();
+        assert_eq!(t.traces_url, "http://collector:4318/v1/traces");
+        assert_eq!(t.service_name, "llm-gateway");
+        assert_eq!(t.sample_ratio, 1.0);
+        assert!(t.headers.is_empty());
+
+        // A URL that already names the signal path is not doubled.
+        let full = tracing_config("otlp_endpoint = \"https://h.example/otlp/v1/traces\"")
+            .unwrap()
+            .tracing
+            .unwrap();
+        assert_eq!(full.traces_url, "https://h.example/otlp/v1/traces");
+    }
+
+    #[test]
+    fn tracing_reads_headers_from_the_environment() {
+        let t = tracing_config(
+            "otlp_endpoint = \"http://c:4318\"\nheaders_env = \"GW_OTLP_HEADERS\"\nservice_name = \"gw-prod\"\nsample_ratio = 0.25",
+        )
+        .unwrap()
+        .tracing
+        .unwrap();
+        assert_eq!(
+            t.headers,
+            [
+                ("api-key".to_owned(), "s3cret".to_owned()),
+                ("x-team".to_owned(), "core".to_owned())
+            ]
+        );
+        assert_eq!(t.service_name, "gw-prod");
+        assert_eq!(t.sample_ratio, 0.25);
+    }
+
+    #[test]
+    fn tracing_rejects_bad_settings_without_echoing_secrets() {
+        for (body, needle) in [
+            ("otlp_endpoint = \"collector:4318\"", "http:// or https://"),
+            ("otlp_endpoint = \"ftp://c/\"", "http:// or https://"),
+            ("otlp_endpoint = \"http://c:4318?x=1\"", "query"),
+            (
+                "otlp_endpoint = \"http://c:4318\"\nsample_ratio = 1.5",
+                "sample_ratio",
+            ),
+            (
+                "otlp_endpoint = \"http://c:4318\"\nsample_ratio = -0.1",
+                "sample_ratio",
+            ),
+            (
+                "otlp_endpoint = \"http://c:4318\"\nsample_ratio = nan",
+                "sample_ratio",
+            ),
+            (
+                "otlp_endpoint = \"http://c:4318\"\nservice_name = \"  \"",
+                "service_name",
+            ),
+            (
+                "otlp_endpoint = \"http://c:4318\"\nheaders_env = \"GW_BAD_HEADERS\"",
+                "name=value",
+            ),
+        ] {
+            match tracing_config(body) {
+                Err(ConfigError::Invalid(msg)) => {
+                    assert!(msg.contains(needle), "{body}: {msg}");
+                    assert!(
+                        !msg.contains("no-equals-sign"),
+                        "echoed a header value: {msg}"
+                    );
+                }
+                other => panic!("{body}: expected Invalid, got {other:?}"),
+            }
+        }
+        // A missing variable and an unknown key are caught too.
+        assert!(matches!(
+            tracing_config("otlp_endpoint = \"http://c:4318\"\nheaders_env = \"NOPE\""),
+            Err(ConfigError::MissingEnv { .. })
+        ));
+        assert!(matches!(
+            tracing_config("otlp_endpoint = \"http://c:4318\"\nbogus = 1"),
+            Err(ConfigError::Parse { .. })
+        ));
+        // The endpoint is required.
+        assert!(matches!(
+            tracing_config("enabled = true"),
+            Err(ConfigError::Parse { .. })
+        ));
     }
 
     #[test]

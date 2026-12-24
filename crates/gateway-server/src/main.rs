@@ -21,12 +21,11 @@ use gateway_providers::{
     AnthropicProvider, AnthropicSettings, OllamaProvider, OllamaSettings, OpenAiProvider,
     OpenAiSettings,
 };
-use gateway_server::config::{self, LogFormat, ProviderKind, ResolvedCapacity, ResolvedConfig};
+use gateway_server::config::{self, ProviderKind, ResolvedCapacity, ResolvedConfig};
 use gateway_server::{
     AdminState, HttpSettings, MetricsState, ModelCatalog, PrometheusMetrics, Readiness,
     ReadinessCheck, RouterParts,
 };
-use tracing_subscriber::EnvFilter;
 
 /// Connect timeout for upstream connections; per-call timeouts are per provider.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -45,10 +44,12 @@ async fn main() -> ExitCode {
 
 async fn run() -> Result<(), String> {
     let path = config_path();
-    let config = config::load(&path, &|var| std::env::var(var).ok()).map_err(|e| e.to_string())?;
-    // After config loading, because the log format is configured; config
-    // errors above go to stderr as plain text.
-    init_logging(config.log_format);
+    let mut config =
+        config::load(&path, &|var| std::env::var(var).ok()).map_err(|e| e.to_string())?;
+    // After config loading, because the log format and trace export are
+    // configured; config errors above go to stderr as plain text.
+    let telemetry =
+        gateway_server::telemetry::init(config.log_format, config.tracing.take()).await?;
 
     let Built {
         gateway,
@@ -92,23 +93,9 @@ async fn run() -> Result<(), String> {
         writer.close().await;
         tracing::info!(dropped = writer.dropped(), "usage writer closed");
     }
+    // Last, so spans from the drain above are included.
+    telemetry.shutdown().await;
     served
-}
-
-/// Installs the global logger: JSON lines by default, text for development.
-/// `RUST_LOG` overrides the level (default `info`).
-fn init_logging(format: LogFormat) {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into());
-    match format {
-        // Event fields sit at the top level next to `message`; the enclosing
-        // request span (with `request_id` and `client`) is added as `span`.
-        LogFormat::Json => tracing_subscriber::fmt()
-            .json()
-            .flatten_event(true)
-            .with_env_filter(filter)
-            .init(),
-        LogFormat::Text => tracing_subscriber::fmt().with_env_filter(filter).init(),
-    }
 }
 
 /// Serves until SIGINT/SIGTERM, then shuts down gracefully: no new

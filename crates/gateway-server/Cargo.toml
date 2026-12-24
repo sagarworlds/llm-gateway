@@ -26,6 +26,10 @@ chrono.workspace = true
 futures.workspace = true
 http-body-util.workspace = true
 async-trait.workspace = true
+opentelemetry.workspace = true
+opentelemetry_sdk.workspace = true
+opentelemetry-otlp.workspace = true
+tracing-opentelemetry.workspace = true
 prometheus.workspace = true
 reqwest.workspace = true
 serde.workspace = true
@@ -38,5 +42,7 @@ tracing-subscriber.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+opentelemetry-proto.workspace = true
+prost.workspace = true
 wiremock.workspace = true
 tokio = { workspace = true, features = ["process"] }
